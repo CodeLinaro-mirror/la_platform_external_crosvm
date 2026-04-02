@@ -507,6 +507,7 @@ rust_library {
         "libsnapshot_crosvm",
         "libsync_rust",
         "libvm_memory",
+        "libzerocopy",
     ],
     proc_macros: ["libenumn"],
     apex_available: ["com.android.virt"],
