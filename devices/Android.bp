@@ -49,6 +49,7 @@ rust_test {
         "usb",
         "virtio-media",
     ],
+    cfgs: ["zerocopy_derive_union_into_bytes"],
     rustlibs: [
         "libacpi_tables",
         "libandroid_audio",
@@ -92,6 +93,7 @@ rust_test {
         "libresources",
         "librutabaga_gfx",
         "libserde",
+        "libserde_bytes",
         "libserde_json",
         "libserde_keyvalue",
         "libsmallvec",
@@ -163,6 +165,7 @@ rust_test {
         "usb",
         "virtio-media",
     ],
+    cfgs: ["zerocopy_derive_union_into_bytes"],
     rustlibs: [
         "libacpi_tables",
         "libandroid_audio",
@@ -207,6 +210,7 @@ rust_test {
         "libresources",
         "librutabaga_gfx",
         "libserde",
+        "libserde_bytes",
         "libserde_json",
         "libserde_keyvalue",
         "libsmallvec",
@@ -273,6 +277,7 @@ rust_library {
         "usb",
         "virtio-media",
     ],
+    cfgs: ["zerocopy_derive_union_into_bytes"],
     rustlibs: [
         "libacpi_tables",
         "libandroid_audio",
@@ -313,6 +318,7 @@ rust_library {
         "libresources",
         "librutabaga_gfx",
         "libserde",
+        "libserde_bytes",
         "libserde_json",
         "libserde_keyvalue",
         "libsmallvec",
