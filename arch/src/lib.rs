@@ -398,6 +398,84 @@ pub struct PciConfig {
     pub mem: Option<MemoryRegionConfig>,
 }
 
+pub const DEFAULT_CPU_CAPACITY: u32 = 1024;
+
+#[sorted]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct VcpuProperties {
+    pub capacity: Option<u32>,
+    pub dynamic_power_coefficient: Option<u32>,
+    pub frequencies: Vec<u32>,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    pub normalized_cpu_ipc_ratio: Option<u32>,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    pub vcpu_domain: Option<u32>,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    pub vcpu_domain_path: Option<PathBuf>,
+}
+
+/// Derives base VCPU properties from various config fields.
+pub fn derive_vcpu_properties(
+    vcpu_count: usize,
+    vcpu_capacity: &std::collections::BTreeMap<usize, u32>,
+    dynamic_power_coefficient: &std::collections::BTreeMap<usize, u32>,
+    vcpu_frequencies: &std::collections::BTreeMap<usize, Vec<u32>>,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    normalized_cpu_ipc_ratio: &std::collections::BTreeMap<usize, u32>,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    vcpu_domain: &std::collections::BTreeMap<usize, u32>,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    vcpu_domain_path: &std::collections::BTreeMap<usize, std::path::PathBuf>,
+) -> std::collections::BTreeMap<usize, VcpuProperties> {
+    let mut vcpu_properties = std::collections::BTreeMap::new();
+    for vcpu_id in 0..vcpu_count {
+        let vcpu_prop_capacity = vcpu_capacity.get(&vcpu_id).copied();
+
+        vcpu_properties.insert(
+            vcpu_id,
+            VcpuProperties {
+                capacity: vcpu_prop_capacity,
+                frequencies: vcpu_frequencies.get(&vcpu_id).cloned().unwrap_or_default(),
+                dynamic_power_coefficient: dynamic_power_coefficient.get(&vcpu_id).copied(),
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    any(target_os = "android", target_os = "linux")
+                ))]
+                normalized_cpu_ipc_ratio: normalized_cpu_ipc_ratio.get(&vcpu_id).copied(),
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    any(target_os = "android", target_os = "linux")
+                ))]
+                vcpu_domain: vcpu_domain.get(&vcpu_id).copied(),
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    any(target_os = "android", target_os = "linux")
+                ))]
+                vcpu_domain_path: vcpu_domain_path.get(&vcpu_id).cloned(),
+            },
+        );
+    }
+    vcpu_properties
+}
+
 /// Holds the pieces needed to build a VM. Passed to `build_vm` in the `LinuxArch` trait below to
 /// create a `RunnableLinuxVm`.
 #[sorted]
@@ -410,16 +488,9 @@ pub struct VmComponents {
     pub bootorder_fw_cfg_blob: Vec<u8>,
     #[cfg(target_arch = "x86_64")]
     pub break_linux_pci_config_io: bool,
-    pub cpu_capacity: BTreeMap<usize, u32>,
-    pub cpu_clusters: Vec<CpuSet>,
-    #[cfg(all(
-        target_arch = "aarch64",
-        any(target_os = "android", target_os = "linux")
-    ))]
-    pub cpu_frequencies: BTreeMap<usize, Vec<u32>>,
+
     pub delay_rt: bool,
     pub dev_pm: Option<DevicePowerManagerConfig>,
-    pub dynamic_power_coefficient: BTreeMap<usize, u32>,
     pub extra_kernel_params: Vec<String>,
     #[cfg(target_arch = "x86_64")]
     pub force_s2idle: bool,
@@ -434,11 +505,7 @@ pub struct VmComponents {
     pub no_i8042: bool,
     pub no_rtc: bool,
     pub no_smt: bool,
-    #[cfg(all(
-        target_arch = "aarch64",
-        any(target_os = "android", target_os = "linux")
-    ))]
-    pub normalized_cpu_ipc_ratios: BTreeMap<usize, u32>,
+
     pub pci_config: PciConfig,
     pub pflash_block_size: u32,
     pub pflash_image: Option<File>,
@@ -454,17 +521,9 @@ pub struct VmComponents {
     pub sve_config: SveConfig,
     pub swiotlb: Option<u64>,
     pub vcpu_affinity: Option<VcpuAffinity>,
-    pub vcpu_count: usize,
-    #[cfg(all(
-        target_arch = "aarch64",
-        any(target_os = "android", target_os = "linux")
-    ))]
-    pub vcpu_domain_paths: BTreeMap<usize, PathBuf>,
-    #[cfg(all(
-        target_arch = "aarch64",
-        any(target_os = "android", target_os = "linux")
-    ))]
-    pub vcpu_domains: BTreeMap<usize, u32>,
+    /// List of vCPU clusters, mapped from pCPU clusters.
+    pub vcpu_clusters: Vec<CpuSet>,
+    pub vcpu_properties: BTreeMap<usize, VcpuProperties>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     pub vfio_platform_pm: bool,
     #[cfg(all(
@@ -607,7 +666,7 @@ pub trait LinuxArch {
     /// * `vcpu` - The VCPU object to configure.
     /// * `vcpu_init` - The data required to initialize VCPU registers and other state.
     /// * `vcpu_id` - The id of the given `vcpu`.
-    /// * `num_cpus` - Number of virtual CPUs the guest will have.
+    /// * `num_vcpus` - Number of virtual CPUs the guest will have.
     /// * `cpu_config` - CPU feature configurations.
     fn configure_vcpu<V: Vm>(
         vm: &V,
@@ -616,7 +675,7 @@ pub trait LinuxArch {
         vcpu: &mut dyn VcpuArch,
         vcpu_init: VcpuInitArch,
         vcpu_id: usize,
-        num_cpus: usize,
+        num_vcpus: usize,
         cpu_config: Option<CpuConfigArch>,
     ) -> Result<(), Self::Error>;
 

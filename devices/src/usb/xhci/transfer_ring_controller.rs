@@ -18,6 +18,7 @@ use super::xhci_transfer::XhciTransferManager;
 use crate::usb::xhci::ring_buffer_controller::Error as RingBufferControllerError;
 use crate::usb::xhci::ring_buffer_controller::RingBufferController;
 use crate::usb::xhci::ring_buffer_controller::TransferDescriptorHandler;
+use crate::usb::xhci::RingBufferStopCallback;
 use crate::utils::EventLoop;
 
 /// Transfer ring controller manages transfer ring.
@@ -46,7 +47,7 @@ impl TransferDescriptorHandler for TransferRingTrbHandler {
     fn handle_transfer_descriptor(
         &self,
         descriptor: TransferDescriptor,
-        completion_event: Event,
+        trigger_event: Event,
     ) -> anyhow::Result<()> {
         let xhci_transfer = self.transfer_manager.create_transfer(
             self.mem.clone(),
@@ -55,7 +56,7 @@ impl TransferDescriptorHandler for TransferRingTrbHandler {
             self.slot_id,
             self.endpoint_id,
             descriptor,
-            completion_event,
+            trigger_event,
             self.stream_id,
         );
         xhci_transfer
@@ -63,14 +64,8 @@ impl TransferDescriptorHandler for TransferRingTrbHandler {
             .context("failed to send transfer to backend")
     }
 
-    fn stop(&self) -> bool {
-        let backend = self.port.backend_device();
-        if backend.is_some() {
-            self.transfer_manager.cancel_all();
-            true
-        } else {
-            false
-        }
+    fn cancel_transfers(&self, callback: RingBufferStopCallback) {
+        self.transfer_manager.cancel_all(callback);
     }
 }
 

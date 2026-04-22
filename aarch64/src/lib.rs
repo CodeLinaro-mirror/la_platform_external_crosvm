@@ -655,7 +655,7 @@ impl arch::LinuxArch for AArch64 {
 
         let mut use_pmu = vm.check_capability(VmCap::ArmPmuV3);
         use_pmu &= !no_pmu;
-        let vcpu_count = components.vcpu_count;
+        let vcpu_count = components.vcpu_properties.len();
         let mut has_pvtime = true;
         let mut vcpus = Vec::with_capacity(vcpu_count);
         let mut vcpu_init = Vec::with_capacity(vcpu_count);
@@ -862,36 +862,53 @@ impl arch::LinuxArch for AArch64 {
             Tube::pair().map_err(Error::CreateTube)?;
         let vcpufreq_shared_tube = Arc::new(Mutex::new(vcpufreq_control_tube));
         #[cfg(any(target_os = "android", target_os = "linux"))]
-        if !components.cpu_frequencies.is_empty() {
+        if components
+            .vcpu_properties
+            .values()
+            .any(|p| !p.frequencies.is_empty())
+        {
             let mut freq_domain_vcpus: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
             let mut freq_domain_perfs: BTreeMap<u32, Arc<AtomicU32>> = BTreeMap::new();
             let mut vcpu_affinities: Vec<u32> = Vec::new();
             for vcpu in 0..vcpu_count {
-                let freq_domain = *components.vcpu_domains.get(&vcpu).unwrap_or(&(vcpu as u32));
+                let props = components
+                    .vcpu_properties
+                    .get(&vcpu)
+                    .expect("missing vcpu props");
+                let freq_domain = props.vcpu_domain.unwrap_or(vcpu as u32);
                 freq_domain_vcpus.entry(freq_domain).or_default().push(vcpu);
-                let vcpu_affinity = match components.vcpu_affinity.clone() {
-                    Some(VcpuAffinity::Global(v)) => v,
-                    Some(VcpuAffinity::PerVcpu(mut m)) => m.remove(&vcpu).unwrap_or_default(),
+                let pcpu = match &components.vcpu_affinity {
+                    Some(VcpuAffinity::Global(s)) => {
+                        s.iter().next().copied().expect("empty global affinity")
+                    }
+                    Some(VcpuAffinity::PerVcpu(m)) => m
+                        .get(&vcpu)
+                        .and_then(|s| s.iter().next().copied())
+                        .expect("missing or empty per-vcpu affinity for vcpu"),
                     None => panic!("vcpu_affinity needs to be set for VirtCpufreq"),
                 };
-                vcpu_affinities.push(vcpu_affinity[0].try_into().unwrap());
+                vcpu_affinities.push(pcpu.try_into().unwrap());
             }
             for domain in freq_domain_vcpus.keys() {
                 let domain_perf = Arc::new(AtomicU32::new(0));
                 freq_domain_perfs.insert(*domain, domain_perf);
             }
             let largest_vcpu_affinity_idx = *vcpu_affinities.iter().max().unwrap() as usize;
-            for (vcpu, vcpu_affinity) in vcpu_affinities.iter().enumerate() {
+            for (vcpu, pcpu) in vcpu_affinities.iter().enumerate() {
+                let props = components
+                    .vcpu_properties
+                    .get(&vcpu)
+                    .expect("missing vcpu props");
                 let mut virtfreq_size = AARCH64_VIRTFREQ_SIZE;
                 if components.virt_cpufreq_v2 {
-                    let domain = *components.vcpu_domains.get(&vcpu).unwrap_or(&(vcpu as u32));
+                    let domain = props.vcpu_domain.unwrap_or(vcpu as u32);
                     virtfreq_size = AARCH64_VIRTFREQ_V2_SIZE;
                     let virt_cpufreq = Arc::new(Mutex::new(VirtCpufreqV2::new(
-                        *vcpu_affinity,
-                        components.cpu_frequencies.get(&vcpu).unwrap().clone(),
-                        components.vcpu_domain_paths.get(&vcpu).cloned(),
+                        *pcpu,
+                        props.frequencies.clone(),
+                        props.vcpu_domain_path.clone(),
                         domain,
-                        *components.normalized_cpu_ipc_ratios.get(&vcpu).unwrap(),
+                        props.normalized_cpu_ipc_ratio.unwrap(),
                         largest_vcpu_affinity_idx,
                         vcpufreq_shared_tube.clone(),
                         freq_domain_vcpus.get(&domain).unwrap().clone(),
@@ -906,15 +923,9 @@ impl arch::LinuxArch for AArch64 {
                         .map_err(Error::RegisterVirtCpufreq)?;
                 } else {
                     let virt_cpufreq = Arc::new(Mutex::new(VirtCpufreq::new(
-                        *vcpu_affinity,
-                        *components.cpu_capacity.get(&vcpu).unwrap(),
-                        *components
-                            .cpu_frequencies
-                            .get(&vcpu)
-                            .unwrap()
-                            .iter()
-                            .max()
-                            .unwrap(),
+                        *pcpu,
+                        props.capacity.unwrap_or(arch::DEFAULT_CPU_CAPACITY),
+                        *props.frequencies.iter().max().unwrap(),
                     )));
                     mmio_bus
                         .insert(
@@ -1018,9 +1029,8 @@ impl arch::LinuxArch for AArch64 {
             dev_resources,
             vcpu_count as u32,
             &|n| get_vcpu_mpidr_aff(&vcpus, n),
-            components.cpu_clusters,
-            components.cpu_capacity,
-            components.cpu_frequencies,
+            components.vcpu_clusters,
+            components.vcpu_properties.clone(),
             fdt_address,
             cmdline
                 .as_str_with_max_len(AARCH64_CMDLINE_MAX_SIZE - 1)
@@ -1042,7 +1052,6 @@ impl arch::LinuxArch for AArch64 {
             vmwdt_cfg,
             dump_device_tree_blob,
             &|writer, phandles| vm.create_fdt(writer, phandles),
-            components.dynamic_power_coefficient,
             device_tree_overlays,
             &serial_devices,
             components.virt_cpufreq_v2,
@@ -1091,7 +1100,7 @@ impl arch::LinuxArch for AArch64 {
         vcpu: &mut dyn VcpuAArch64,
         vcpu_init: VcpuInitAArch64,
         _vcpu_id: usize,
-        _num_cpus: usize,
+        _num_vcpus: usize,
         _cpu_config: Option<CpuConfigAArch64>,
     ) -> std::result::Result<(), Self::Error> {
         for (reg, value) in vcpu_init.regs.iter() {
@@ -1530,12 +1539,12 @@ impl AArch64 {
         map_func: G,
     ) -> std::result::Result<BTreeMap<usize, T>, base::Error>
     where
-        F: Fn(usize) -> std::result::Result<bool, base::Error>,
+        F: Fn(usize) -> bool,
         G: Fn(usize) -> std::result::Result<T, base::Error>,
     {
         let mut cpu_map = BTreeMap::new();
         for cpu_id in 0..num_cpus {
-            if filter_func(cpu_id)? {
+            if filter_func(cpu_id) {
                 cpu_map.insert(cpu_id, map_func(cpu_id)?);
             }
         }
@@ -1639,7 +1648,7 @@ mod tests {
     #[test]
     fn collect_for_each_cpu_simple() {
         let num_cpus = 2;
-        let filter_func = |_cpu_id: usize| -> std::result::Result<bool, base::Error> { Ok(true) };
+        let filter_func = |_cpu_id: usize| -> bool { true };
         let map_func = |cpu_id: usize| -> std::result::Result<usize, base::Error> { Ok(cpu_id) };
         let result = AArch64::collect_for_each_cpu(num_cpus, filter_func, map_func).unwrap();
 
@@ -1651,8 +1660,7 @@ mod tests {
     #[test]
     fn collect_for_each_cpu_filter() {
         let num_cpus = 2;
-        let filter_func =
-            |cpu_id: usize| -> std::result::Result<bool, base::Error> { Ok(cpu_id % 2 == 0) };
+        let filter_func = |cpu_id: usize| -> bool { cpu_id % 2 == 0 };
         let map_func = |cpu_id: usize| -> std::result::Result<usize, base::Error> { Ok(cpu_id) };
         let result = AArch64::collect_for_each_cpu(num_cpus, filter_func, map_func).unwrap();
 
@@ -1663,7 +1671,7 @@ mod tests {
     #[test]
     fn collect_for_each_cpu_map() {
         let num_cpus = 4;
-        let filter_func = |_| -> std::result::Result<bool, base::Error> { Ok(true) };
+        let filter_func = |_| -> bool { true };
         let map_func =
             |cpu_id: usize| -> std::result::Result<usize, base::Error> { Ok(cpu_id * 2) };
         let result = AArch64::collect_for_each_cpu(num_cpus, filter_func, map_func).unwrap();
@@ -1674,20 +1682,9 @@ mod tests {
     }
 
     #[test]
-    fn collect_for_each_cpu_filter_error() {
-        let num_cpus = 1;
-        let filter_func =
-            |_| -> std::result::Result<bool, base::Error> { Err(base::Error::new(libc::EINVAL)) };
-        let map_func = |cpu_id: usize| -> std::result::Result<usize, base::Error> { Ok(cpu_id) };
-        let result = AArch64::collect_for_each_cpu(num_cpus, filter_func, map_func);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().errno(), libc::EINVAL);
-    }
-
-    #[test]
     fn collect_for_each_cpu_map_error() {
         let num_cpus = 1;
-        let filter_func = |_| -> std::result::Result<bool, base::Error> { Ok(true) };
+        let filter_func = |_| -> bool { true };
         let map_func =
             |_| -> std::result::Result<usize, base::Error> { Err(base::Error::new(libc::EINVAL)) };
         let result = AArch64::collect_for_each_cpu(num_cpus, filter_func, map_func);
