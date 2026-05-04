@@ -63,7 +63,90 @@
     "win_util"
   ],
   "global_defaults": "crosvm_defaults",
-  "apex_available": ["com.android.virt"],
+  "variants": [
+    {},
+    {
+      "features": [
+        "android-sparse",
+        "balloon",
+        "geniezone",
+        "gunyah",
+        "halla"
+      ],
+      "module_blocklist": [
+        "libprebuilts",
+        "libproto_build_tools",
+        "libandroid_audio",
+        // prevent cargo_embargo from generating
+        // libcrosvm_control_shared_minimal and
+        // libcrosvm_control_static_minimal since
+        // we don't link to them anyway
+        "libcrosvm_control_shared",
+        "libcrosvm_control_static",
+        "libgpu_display"
+      ],
+      "package": {
+        "crosvm": {
+          "add_module_block": "cargo2android_module_minimal.bp.fragment",
+          "host_supported": false,
+          "dep_blocklist": [
+            // These libraries get linked into crosvm, but it's unclear
+            // what features need them. microdroid boots just fine without
+            // thenm, so block them to speed up build.
+            "libandroid_audio",
+            "libbit_field_crosvm",
+            "liblibcras",
+            "libnet_util",
+            "libswap",
+            "libsnapshot",
+            "libvhost",
+            "libbit_field",
+            "libzerocopy",
+            "libuuid",
+            // Keep cargo2android from adding ISA specific deps so that we can
+            // add them correctly via patches.
+            "libx86_64",
+            "libaarch64",
+            "libriscv64"
+          ]
+        }
+      },
+      "tests": false,
+      "suffix": "_minimal",
+      "workspace_excludes": [
+        "audio_streams_conformance_test",
+        "baremetal",
+        "catapult_converter",
+        "cros_asyncv2",
+        "cros_fuzz",
+        "crosvm-fuzz",
+        "crosvm_plugin",
+        "delegate",
+        "e2e_tests",
+        "ffmpeg",
+        "fixture",
+        "gpu_buffer",
+        "libva",
+        "libvda",
+        "p9-fuzz",
+        "prebuilts",
+        "proto_build_tools",
+        "qcow_utils",
+        "sandbox",
+        "swap",
+        "system_api",
+        "tpm2",
+        "tpm2-sys",
+        "tube_transporter",
+        "win_audio",
+        "win_util",
+        "gpu_display"
+      ]
+    }
+  ],
+  "apex_available": [
+    "com.android.virt"
+  ],
   "product_available": false,
   "vendor_available": false,
   "module_name_overrides": {
@@ -92,6 +175,9 @@
     "crosvm": [
       "//visibility:public"
     ],
+    "crosvm_minimal": [
+      "//packages/modules/Virtualization:__subpackages__"
+    ],
     "libcrosvm_control_static": [
       "//packages/modules/Virtualization/android/virtmgr"
     ],
@@ -99,9 +185,9 @@
       "//packages/modules/Virtualization/android/virtmgr"
     ],
     "libfuse_rust": [
-        "//packages/modules/Virtualization/guest/authfs",
-        "//packages/modules/Virtualization/guest/zipfuse",
-        "//packages/modules/Virtualization/tests/authfs"
+      "//packages/modules/Virtualization/guest/authfs",
+      "//packages/modules/Virtualization/guest/zipfuse",
+      "//packages/modules/Virtualization/tests/authfs"
     ]
   },
   "package": {

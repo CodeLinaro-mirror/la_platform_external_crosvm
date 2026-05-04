@@ -56,6 +56,42 @@ rust_library {
     apex_available: ["com.android.virt"],
 }
 
+rust_library {
+    name: "libvm_control_minimal",
+    defaults: ["crosvm_defaults"],
+    host_supported: true,
+    crate_name: "vm_control",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/lib.rs",
+    edition: "2021",
+    features: ["balloon"],
+    rustlibs: [
+        "libanyhow",
+        "libballoon_control",
+        "libbase_rust",
+        "libcfg_if",
+        "libhypervisor",
+        "liblibc",
+        "libmetrics",
+        "libmetrics_events",
+        "libresources",
+        "librutabaga_gfx",
+        "libserde",
+        "libserde_json",
+        "libserde_keyvalue",
+        "libsnapshot_crosvm",
+        "libstatic_assertions",
+        "libswap",
+        "libsync_rust",
+        "libthiserror",
+        "libvm_control_product",
+        "libvm_memory",
+    ],
+    proc_macros: ["libremain"],
+    apex_available: ["com.android.virt"],
+}
+
 rust_test {
     name: "vm_control_test_src_lib",
     defaults: ["crosvm_defaults"],
