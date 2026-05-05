@@ -555,8 +555,12 @@ pub fn run_vcpu<V>(
 where
     V: VcpuArch + 'static,
 {
+    #[cfg(target_os = "linux")]
+    let thread_name = format!("crosvm_vcpu{cpu_id}");
+    #[cfg(target_os = "android")]
+    let thread_name = format!("vcpu{cpu_id}");
     thread::Builder::new()
-        .name(format!("crosvm_vcpu{cpu_id}"))
+        .name(thread_name)
         .spawn(move || {
             // Having a closure returning ExitState guarentees that we
             // send a VmEventType on all code paths after the closure
