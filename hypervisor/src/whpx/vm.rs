@@ -25,7 +25,6 @@ use base::Protection;
 use base::RawDescriptor;
 use base::Result;
 use base::SafeDescriptor;
-use base::SendTube;
 use fnv::FnvHashMap;
 use libc::EEXIST;
 use libc::EFAULT;
@@ -69,20 +68,17 @@ use crate::VmX86_64;
 
 pub struct WhpxVm {
     whpx: Whpx,
-    // reference counted, since we need to implement try_clone or some variation.
-    // There is only ever 1 create/1 delete partition unlike dup/close handle variations.
+    // reference counted, since it is shared with WhpxVcpu.
     vm_partition: Arc<SafePartition>,
     guest_mem: GuestMemory,
-    mem_regions: Arc<Mutex<BTreeMap<MemSlot, (GuestAddress, Box<dyn MappedRegion>)>>>,
+    mem_regions: Mutex<BTreeMap<MemSlot, (GuestAddress, Box<dyn MappedRegion>)>>,
     /// A min heap of MemSlot numbers that were used and then removed and can now be re-used
-    mem_slot_gaps: Arc<Mutex<BinaryHeap<Reverse<MemSlot>>>>,
+    mem_slot_gaps: Mutex<BinaryHeap<Reverse<MemSlot>>>,
     // WHPX's implementation of ioevents makes several assumptions about how crosvm uses ioevents:
     //   1. All ioevents use Datamatch::AnyLength. We don't bother checking the datamatch, which
     //      will make this faster.
     //   2. We only ever register one eventfd to each address. This simplifies our data structure.
-    ioevents: Arc<RwLock<FnvHashMap<IoEventAddress, Event>>>,
-    // Tube to send events to control.
-    vm_evt_wrtube: Option<SendTube>,
+    ioevents: RwLock<FnvHashMap<IoEventAddress, Event>>,
 }
 
 impl WhpxVm {
@@ -92,7 +88,6 @@ impl WhpxVm {
         guest_mem: GuestMemory,
         cpuid: CpuId,
         apic_emulation: bool,
-        vm_evt_wrtube: Option<SendTube>,
     ) -> WhpxResult<WhpxVm> {
         let partition = SafePartition::new()?;
         // setup partition defaults.
@@ -240,10 +235,9 @@ impl WhpxVm {
             whpx: whpx.clone(),
             vm_partition: Arc::new(partition),
             guest_mem,
-            mem_regions: Arc::new(Mutex::new(BTreeMap::new())),
-            mem_slot_gaps: Arc::new(Mutex::new(BinaryHeap::new())),
+            mem_regions: Default::default(),
+            mem_slot_gaps: Default::default(),
             ioevents: Default::default(),
-            vm_evt_wrtube,
         })
     }
 
@@ -267,7 +261,7 @@ impl WhpxVm {
     }
 
     /// Set the current state of the specified VCPU's local APIC
-    pub fn set_vcpu_lapic_state(&mut self, vcpu_id: usize, state: &LapicState) -> Result<()> {
+    pub fn set_vcpu_lapic_state(&self, vcpu_id: usize, state: &LapicState) -> Result<()> {
         let buffer = WhpxLapicState::from(state);
         check_whpx!(unsafe {
             WHvSetVirtualProcessorInterruptControllerState(
@@ -344,7 +338,7 @@ impl WhpxVm {
     ///
     /// This will make crosvm unable to access the memory, and allow Windows to reclaim it for other
     /// uses when memory is in demand.
-    fn handle_inflate(&mut self, guest_address: GuestAddress, size: u64) -> Result<()> {
+    fn handle_inflate(&self, guest_address: GuestAddress, size: u64) -> Result<()> {
         info!(
             "Balloon: Requested WHPX unmap of addr: {:?}, size: {:?}",
             guest_address, size
@@ -384,7 +378,7 @@ impl WhpxVm {
     /// To do this, reclaim the memory from Windows first, then remap it into the hypervisor
     /// partition. Remapped memory has no guarantee of content, and the guest should not expect
     /// it to.
-    fn handle_deflate(&mut self, guest_address: GuestAddress, size: u64) -> Result<()> {
+    fn handle_deflate(&self, guest_address: GuestAddress, size: u64) -> Result<()> {
         info!(
             "Balloon: Requested WHPX unmap of addr: {:?}, size: {:?}",
             guest_address, size
@@ -480,22 +474,6 @@ pub fn dirty_log_bitmap_size(size: usize) -> usize {
 }
 
 impl Vm for WhpxVm {
-    /// Makes a shallow clone of this `Vm`.
-    fn try_clone(&self) -> Result<Self> {
-        Ok(WhpxVm {
-            whpx: self.whpx.try_clone()?,
-            vm_partition: self.vm_partition.clone(),
-            guest_mem: self.guest_mem.clone(),
-            mem_regions: self.mem_regions.clone(),
-            mem_slot_gaps: self.mem_slot_gaps.clone(),
-            ioevents: self.ioevents.clone(),
-            vm_evt_wrtube: self
-                .vm_evt_wrtube
-                .as_ref()
-                .map(|t| t.try_clone().expect("could not clone vm_evt_wrtube")),
-        })
-    }
-
     fn try_clone_descriptor(&self) -> Result<SafeDescriptor> {
         Err(Error::new(ENOTSUP))
     }
@@ -532,7 +510,7 @@ impl Vm for WhpxVm {
     }
 
     fn add_memory_region(
-        &mut self,
+        &self,
         guest_addr: GuestAddress,
         mem: Box<dyn MappedRegion>,
         read_only: bool,
@@ -574,7 +552,7 @@ impl Vm for WhpxVm {
         Ok(slot)
     }
 
-    fn msync_memory_region(&mut self, slot: MemSlot, offset: usize, size: usize) -> Result<()> {
+    fn msync_memory_region(&self, slot: MemSlot, offset: usize, size: usize) -> Result<()> {
         let mut regions = self.mem_regions.lock();
         let (_, mem) = regions.get_mut(&slot).ok_or(Error::new(ENOENT))?;
 
@@ -586,7 +564,7 @@ impl Vm for WhpxVm {
         })
     }
 
-    fn remove_memory_region(&mut self, slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
+    fn remove_memory_region(&self, slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
         let mut regions = self.mem_regions.lock();
         if !regions.contains_key(&slot) {
             return Err(Error::new(ENOENT));
@@ -646,8 +624,8 @@ impl Vm for WhpxVm {
     }
 
     fn register_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()> {
@@ -655,8 +633,6 @@ impl Vm for WhpxVm {
             error!("WHPX currently only supports Datamatch::AnyLength");
             return Err(Error::new(ENOTSUP));
         }
-
-        let evt = evt.try_clone()?;
 
         let mut ioevents = self.ioevents.write().unwrap();
 
@@ -671,8 +647,8 @@ impl Vm for WhpxVm {
     }
 
     fn unregister_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()> {
@@ -686,7 +662,7 @@ impl Vm for WhpxVm {
         match ioevents.get(&addr) {
             Some(existing_evt) => {
                 // evt should match the existing evt associated with addr
-                if evt != existing_evt {
+                if evt != *existing_evt {
                     return Err(Error::new(ENOENT));
                 }
                 ioevents.remove(&addr);
@@ -711,7 +687,7 @@ impl Vm for WhpxVm {
         Ok(())
     }
 
-    fn enable_hypercalls(&mut self, _nr: u64, _count: usize) -> Result<()> {
+    fn enable_hypercalls(&self, _nr: u64, _count: usize) -> Result<()> {
         Err(Error::new(ENOTSUP))
     }
 
@@ -724,7 +700,7 @@ impl Vm for WhpxVm {
     }
 
     fn add_fd_mapping(
-        &mut self,
+        &self,
         slot: u32,
         offset: usize,
         size: usize,
@@ -742,7 +718,7 @@ impl Vm for WhpxVm {
         }
     }
 
-    fn remove_mapping(&mut self, slot: u32, offset: usize, size: usize) -> Result<()> {
+    fn remove_mapping(&self, slot: u32, offset: usize, size: usize) -> Result<()> {
         let mut regions = self.mem_regions.lock();
         let (_, region) = regions.get_mut(&slot).ok_or(Error::new(EINVAL))?;
 
@@ -753,7 +729,7 @@ impl Vm for WhpxVm {
         }
     }
 
-    fn handle_balloon_event(&mut self, event: BalloonEvent) -> Result<()> {
+    fn handle_balloon_event(&self, event: BalloonEvent) -> Result<()> {
         match event {
             BalloonEvent::Inflate(m) => self.handle_inflate(m.guest_address, m.size),
             BalloonEvent::Deflate(m) => self.handle_deflate(m.guest_address, m.size),
@@ -772,8 +748,8 @@ impl VmX86_64 for WhpxVm {
         &self.whpx
     }
 
-    fn create_vcpu(&self, id: usize) -> Result<Box<dyn VcpuX86_64>> {
-        Ok(Box::new(WhpxVcpu::new(
+    fn create_vcpu(&self, id: usize) -> Result<Arc<dyn VcpuX86_64>> {
+        Ok(Arc::new(WhpxVcpu::new(
             self.vm_partition.clone(),
             id.try_into().unwrap(),
         )?))
@@ -793,11 +769,7 @@ impl VmX86_64 for WhpxVm {
         Ok(())
     }
 
-    fn load_protected_vm_firmware(
-        &mut self,
-        _fw_addr: GuestAddress,
-        _fw_max_size: u64,
-    ) -> Result<()> {
+    fn load_protected_vm_firmware(&self, _fw_addr: GuestAddress, _fw_max_size: u64) -> Result<()> {
         // WHPX does not support protected VMs
         Err(Error::new(libc::ENXIO))
     }
@@ -820,15 +792,8 @@ mod tests {
         let whpx = Whpx::new().expect("failed to instantiate whpx");
         let local_apic_supported = Whpx::check_whpx_feature(WhpxFeature::LocalApicEmulation)
             .expect("failed to get whpx features");
-        WhpxVm::new(
-            &whpx,
-            cpu_count,
-            mem,
-            CpuId::new(0),
-            local_apic_supported,
-            None,
-        )
-        .expect("failed to create whpx vm")
+        WhpxVm::new(&whpx, cpu_count, mem, CpuId::new(0), local_apic_supported)
+            .expect("failed to create whpx vm")
     }
 
     #[test]
@@ -852,18 +817,6 @@ mod tests {
             GuestMemory::new(&[(GuestAddress(0), 0x1000)]).expect("failed to create guest memory");
         let vm = new_vm(cpu_count, mem);
         vm.create_vcpu(0).expect("failed to create vcpu");
-    }
-
-    #[test]
-    fn try_clone() {
-        if !Whpx::is_enabled() {
-            return;
-        }
-        let cpu_count = 1;
-        let mem =
-            GuestMemory::new(&[(GuestAddress(0), 0x1000)]).expect("failed to create guest memory");
-        let vm = new_vm(cpu_count, mem);
-        let _vm_clone = vm.try_clone().expect("failed to clone whpx vm");
     }
 
     #[test]
@@ -913,23 +866,31 @@ mod tests {
         let cpu_count = 1;
         let mem =
             GuestMemory::new(&[(GuestAddress(0), 0x1000)]).expect("failed to create guest memory");
-        let mut vm = new_vm(cpu_count, mem);
+        let vm = new_vm(cpu_count, mem);
         let evt = Event::new().expect("failed to create event");
         let otherevt = Event::new().expect("failed to create event");
-        vm.register_ioevent(&evt, IoEventAddress::Pio(0xf4), Datamatch::AnyLength)
-            .unwrap();
-        vm.register_ioevent(&evt, IoEventAddress::Mmio(0x1000), Datamatch::AnyLength)
-            .unwrap();
+        vm.register_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Pio(0xf4),
+            Datamatch::AnyLength,
+        )
+        .unwrap();
+        vm.register_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Mmio(0x1000),
+            Datamatch::AnyLength,
+        )
+        .unwrap();
 
         vm.register_ioevent(
-            &otherevt,
+            otherevt.try_clone().unwrap(),
             IoEventAddress::Mmio(0x1000),
             Datamatch::AnyLength,
         )
         .expect_err("WHPX should not allow you to register two events for the same address");
 
         vm.register_ioevent(
-            &otherevt,
+            otherevt.try_clone().unwrap(),
             IoEventAddress::Mmio(0x1000),
             Datamatch::U8(None),
         )
@@ -938,7 +899,7 @@ mod tests {
         );
 
         vm.register_ioevent(
-            &otherevt,
+            otherevt.try_clone().unwrap(),
             IoEventAddress::Mmio(0x1000),
             Datamatch::U32(Some(0xf6)),
         )
@@ -946,17 +907,33 @@ mod tests {
             "WHPX should not allow you to register ioevents with Datamatches other than AnyLength",
         );
 
-        vm.unregister_ioevent(&otherevt, IoEventAddress::Pio(0xf4), Datamatch::AnyLength)
+        vm.unregister_ioevent(otherevt, IoEventAddress::Pio(0xf4), Datamatch::AnyLength)
             .expect_err("unregistering an unknown event should fail");
-        vm.unregister_ioevent(&evt, IoEventAddress::Pio(0xf5), Datamatch::AnyLength)
-            .expect_err("unregistering an unknown PIO address should fail");
-        vm.unregister_ioevent(&evt, IoEventAddress::Pio(0x1000), Datamatch::AnyLength)
-            .expect_err("unregistering an unknown PIO address should fail");
-        vm.unregister_ioevent(&evt, IoEventAddress::Mmio(0xf4), Datamatch::AnyLength)
-            .expect_err("unregistering an unknown MMIO address should fail");
-        vm.unregister_ioevent(&evt, IoEventAddress::Pio(0xf4), Datamatch::AnyLength)
-            .unwrap();
-        vm.unregister_ioevent(&evt, IoEventAddress::Mmio(0x1000), Datamatch::AnyLength)
+        vm.unregister_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Pio(0xf5),
+            Datamatch::AnyLength,
+        )
+        .expect_err("unregistering an unknown PIO address should fail");
+        vm.unregister_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Pio(0x1000),
+            Datamatch::AnyLength,
+        )
+        .expect_err("unregistering an unknown PIO address should fail");
+        vm.unregister_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Mmio(0xf4),
+            Datamatch::AnyLength,
+        )
+        .expect_err("unregistering an unknown MMIO address should fail");
+        vm.unregister_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Pio(0xf4),
+            Datamatch::AnyLength,
+        )
+        .unwrap();
+        vm.unregister_ioevent(evt, IoEventAddress::Mmio(0x1000), Datamatch::AnyLength)
             .unwrap();
     }
 
@@ -968,13 +945,21 @@ mod tests {
         let cpu_count = 1;
         let mem =
             GuestMemory::new(&[(GuestAddress(0), 0x1000)]).expect("failed to create guest memory");
-        let mut vm = new_vm(cpu_count, mem);
+        let vm = new_vm(cpu_count, mem);
         let evt = Event::new().expect("failed to create event");
         let evt2 = Event::new().expect("failed to create event");
-        vm.register_ioevent(&evt, IoEventAddress::Pio(0x1000), Datamatch::AnyLength)
-            .unwrap();
-        vm.register_ioevent(&evt2, IoEventAddress::Mmio(0x1000), Datamatch::AnyLength)
-            .unwrap();
+        vm.register_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Pio(0x1000),
+            Datamatch::AnyLength,
+        )
+        .unwrap();
+        vm.register_ioevent(
+            evt2.try_clone().unwrap(),
+            IoEventAddress::Mmio(0x1000),
+            Datamatch::AnyLength,
+        )
+        .unwrap();
 
         // Check a pio address
         vm.handle_io_events(IoEventAddress::Pio(0x1000), &[])
@@ -1026,7 +1011,7 @@ mod tests {
         let cpu_count = 1;
         let mem =
             GuestMemory::new(&[(GuestAddress(0), 0x1000)]).expect("failed to create guest memory");
-        let mut vm = new_vm(cpu_count, mem);
+        let vm = new_vm(cpu_count, mem);
         let mem_size = 0x1000;
         let shm = SharedMemory::new("test", mem_size as u64).unwrap();
         let mem = MemoryMappingBuilder::new(mem_size)
@@ -1051,7 +1036,7 @@ mod tests {
         let cpu_count = 1;
         let mem =
             GuestMemory::new(&[(GuestAddress(0), 0x1000)]).expect("failed to create guest memory");
-        let mut vm = new_vm(cpu_count, mem);
+        let vm = new_vm(cpu_count, mem);
         let mem_size = 0x1000;
         let shm = SharedMemory::new("test", mem_size as u64).unwrap();
         let mem = MemoryMappingBuilder::new(mem_size)
@@ -1081,7 +1066,7 @@ mod tests {
         let cpu_count = 1;
         let mem =
             GuestMemory::new(&[(GuestAddress(0), 0x1000)]).expect("failed to create guest memory");
-        let mut vm = new_vm(cpu_count, mem);
+        let vm = new_vm(cpu_count, mem);
         assert!(vm.remove_memory_region(0).is_err());
     }
 
@@ -1093,7 +1078,7 @@ mod tests {
         let cpu_count = 1;
         let mem =
             GuestMemory::new(&[(GuestAddress(0), 0x10000)]).expect("failed to create guest memory");
-        let mut vm = new_vm(cpu_count, mem);
+        let vm = new_vm(cpu_count, mem);
         let mem_size = 0x2000;
         let shm = SharedMemory::new("test", mem_size as u64).unwrap();
         let mem = MemoryMappingBuilder::new(mem_size)
@@ -1119,7 +1104,7 @@ mod tests {
         let cpu_count = 1;
         let mem =
             GuestMemory::new(&[(GuestAddress(0), 0x1000)]).expect("failed to create guest memory");
-        let mut vm = new_vm(cpu_count, mem);
+        let vm = new_vm(cpu_count, mem);
         let mem_size = 0x1000;
         let shm = SharedMemory::new("test", mem_size as u64).unwrap();
         let mem = MemoryMappingBuilder::new(mem_size)

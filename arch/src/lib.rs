@@ -58,8 +58,13 @@ pub use fdt::apply_device_tree_overlays;
 pub use fdt::DtbOverlay;
 #[cfg(feature = "gdb")]
 use gdbstub::arch::Arch;
+pub use hypervisor::CpuConfigArch;
+pub use hypervisor::HypervisorArch;
 use hypervisor::MemCacheType;
+pub use hypervisor::VcpuArch;
+pub use hypervisor::VcpuInitArch;
 use hypervisor::Vm;
+pub use hypervisor::VmArch;
 #[cfg(windows)]
 use jail::FakeMinijailStub as Minijail;
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -96,29 +101,14 @@ cfg_if::cfg_if! {
         pub use devices::IrqChipAArch64 as IrqChipArch;
         #[cfg(feature = "gdb")]
         pub use gdbstub_arch::aarch64::AArch64 as GdbArch;
-        pub use hypervisor::CpuConfigAArch64 as CpuConfigArch;
-        pub use hypervisor::Hypervisor as HypervisorArch;
-        pub use hypervisor::VcpuAArch64 as VcpuArch;
-        pub use hypervisor::VcpuInitAArch64 as VcpuInitArch;
-        pub use hypervisor::VmAArch64 as VmArch;
     } else if #[cfg(target_arch = "riscv64")] {
         pub use devices::IrqChipRiscv64 as IrqChipArch;
         #[cfg(feature = "gdb")]
         pub use gdbstub_arch::riscv::Riscv64 as GdbArch;
-        pub use hypervisor::CpuConfigRiscv64 as CpuConfigArch;
-        pub use hypervisor::Hypervisor as HypervisorArch;
-        pub use hypervisor::VcpuInitRiscv64 as VcpuInitArch;
-        pub use hypervisor::VcpuRiscv64 as VcpuArch;
-        pub use hypervisor::VmRiscv64 as VmArch;
     } else if #[cfg(target_arch = "x86_64")] {
         pub use devices::IrqChipX86_64 as IrqChipArch;
         #[cfg(feature = "gdb")]
         pub use gdbstub_arch::x86::X86_64_SSE as GdbArch;
-        pub use hypervisor::CpuConfigX86_64 as CpuConfigArch;
-        pub use hypervisor::HypervisorX86_64 as HypervisorArch;
-        pub use hypervisor::VcpuInitX86_64 as VcpuInitArch;
-        pub use hypervisor::VcpuX86_64 as VcpuArch;
-        pub use hypervisor::VmX86_64 as VmArch;
     }
 }
 
@@ -536,14 +526,14 @@ pub struct VmComponents {
 
 /// Holds the elements needed to run a Linux VM. Created by `build_vm`.
 #[sorted]
-pub struct RunnableLinuxVm<V: VmArch, Vcpu: VcpuArch> {
+pub struct RunnableLinuxVm {
     pub bat_control: Option<BatControl>,
     pub delay_rt: bool,
     pub devices_thread: Option<std::thread::JoinHandle<()>>,
     pub hotplug_bus: BTreeMap<u8, Arc<Mutex<dyn HotPlugBus>>>,
     pub hypercall_bus: Arc<Bus>,
     pub io_bus: Arc<Bus>,
-    pub irq_chip: Box<dyn IrqChipArch>,
+    pub irq_chip: Arc<dyn IrqChipArch>,
     pub mmio_bus: Arc<Bus>,
     pub no_smt: bool,
     pub pid_debug_label_map: BTreeMap<u32, String>,
@@ -560,8 +550,8 @@ pub struct RunnableLinuxVm<V: VmArch, Vcpu: VcpuArch> {
     pub vcpu_init: Vec<VcpuInitArch>,
     /// If vcpus is None, then it's the responsibility of the vcpu thread to create vcpus.
     /// If it's Some, then `build_vm` already created the vcpus.
-    pub vcpus: Option<Vec<Vcpu>>,
-    pub vm: V,
+    pub vcpus: Option<Vec<Arc<dyn VcpuArch>>>,
+    pub vm: Arc<dyn VmArch>,
     pub vm_request_tubes: Vec<Tube>,
 }
 
@@ -604,8 +594,8 @@ pub trait LinuxArch {
     /// # Arguments
     ///
     /// * `vm` - The virtual machine to be used as a template for the `SystemAllocator`.
-    fn get_system_allocator_config<V: Vm>(
-        vm: &V,
+    fn get_system_allocator_config(
+        vm: &dyn Vm,
         arch_memory_layout: &Self::ArchMemoryLayout,
     ) -> SystemAllocatorConfig;
 
@@ -629,7 +619,7 @@ pub trait LinuxArch {
     /// * `pflash_jail` - Jail used for pflash device created here.
     /// * `fw_cfg_jail` - Jail used for fw_cfg device created here.
     /// * `device_tree_overlays` - Device tree overlay binaries
-    fn build_vm<V, Vcpu>(
+    fn build_vm(
         components: VmComponents,
         arch_memory_layout: &Self::ArchMemoryLayout,
         vm_evt_wrtube: &SendTube,
@@ -637,10 +627,10 @@ pub trait LinuxArch {
         serial_parameters: &BTreeMap<(SerialHardware, u8), SerialParameters>,
         serial_jail: Option<Minijail>,
         battery: (Option<BatteryType>, Option<Minijail>),
-        vm: V,
+        vm: Arc<dyn VmArch>,
         ramoops_region: Option<pstore::RamoopsRegion>,
         devices: Vec<(Box<dyn BusDeviceObj>, Option<Minijail>)>,
-        irq_chip: &mut dyn IrqChipArch,
+        irq_chip: Arc<dyn IrqChipArch>,
         vcpu_ids: &mut Vec<usize>,
         dump_device_tree_blob: Option<PathBuf>,
         debugcon_jail: Option<Minijail>,
@@ -651,10 +641,7 @@ pub trait LinuxArch {
         device_tree_overlays: Vec<DtbOverlay>,
         fdt_position: Option<FdtPosition>,
         no_pmu: bool,
-    ) -> std::result::Result<RunnableLinuxVm<V, Vcpu>, Self::Error>
-    where
-        V: VmArch,
-        Vcpu: VcpuArch;
+    ) -> std::result::Result<RunnableLinuxVm, Self::Error>;
 
     /// Configures the vcpu and should be called once per vcpu from the vcpu's thread.
     ///
@@ -668,11 +655,11 @@ pub trait LinuxArch {
     /// * `vcpu_id` - The id of the given `vcpu`.
     /// * `num_vcpus` - Number of virtual CPUs the guest will have.
     /// * `cpu_config` - CPU feature configurations.
-    fn configure_vcpu<V: Vm>(
-        vm: &V,
+    fn configure_vcpu(
+        vm: &dyn Vm,
         hypervisor: &dyn HypervisorArch,
-        irq_chip: &mut dyn IrqChipArch,
-        vcpu: &mut dyn VcpuArch,
+        irq_chip: &dyn IrqChipArch,
+        vcpu: &dyn VcpuArch,
         vcpu_init: VcpuInitArch,
         vcpu_id: usize,
         num_vcpus: usize,
@@ -680,8 +667,8 @@ pub trait LinuxArch {
     ) -> Result<(), Self::Error>;
 
     /// Configures and add a pci device into vm
-    fn register_pci_device<V: VmArch, Vcpu: VcpuArch>(
-        linux: &mut RunnableLinuxVm<V, Vcpu>,
+    fn register_pci_device(
+        linux: &mut RunnableLinuxVm,
         device: Box<dyn PciDevice>,
         #[cfg(any(target_os = "android", target_os = "linux"))] minijail: Option<Minijail>,
         resources: &mut SystemAllocator,
@@ -703,18 +690,21 @@ pub trait LinuxArch {
 }
 
 #[cfg(feature = "gdb")]
-pub trait GdbOps<T: VcpuArch> {
+pub trait GdbOps {
     type Error: StdError;
 
     /// Reads vCPU's registers.
-    fn read_registers(vcpu: &T) -> Result<<GdbArch as Arch>::Registers, Self::Error>;
+    fn read_registers(vcpu: &dyn VcpuArch) -> Result<<GdbArch as Arch>::Registers, Self::Error>;
 
     /// Writes vCPU's registers.
-    fn write_registers(vcpu: &T, regs: &<GdbArch as Arch>::Registers) -> Result<(), Self::Error>;
+    fn write_registers(
+        vcpu: &dyn VcpuArch,
+        regs: &<GdbArch as Arch>::Registers,
+    ) -> Result<(), Self::Error>;
 
     /// Reads bytes from the guest memory.
     fn read_memory(
-        vcpu: &T,
+        vcpu: &dyn VcpuArch,
         guest_mem: &GuestMemory,
         vaddr: GuestAddress,
         len: usize,
@@ -722,7 +712,7 @@ pub trait GdbOps<T: VcpuArch> {
 
     /// Writes bytes to the specified guest memory.
     fn write_memory(
-        vcpu: &T,
+        vcpu: &dyn VcpuArch,
         guest_mem: &GuestMemory,
         vaddr: GuestAddress,
         buf: &[u8],
@@ -731,23 +721,29 @@ pub trait GdbOps<T: VcpuArch> {
     /// Reads bytes from the guest register.
     ///
     /// Returns an empty vector if `reg_id` is valid but the register is not available.
-    fn read_register(vcpu: &T, reg_id: <GdbArch as Arch>::RegId) -> Result<Vec<u8>, Self::Error>;
+    fn read_register(
+        vcpu: &dyn VcpuArch,
+        reg_id: <GdbArch as Arch>::RegId,
+    ) -> Result<Vec<u8>, Self::Error>;
 
     /// Writes bytes to the specified guest register.
     fn write_register(
-        vcpu: &T,
+        vcpu: &dyn VcpuArch,
         reg_id: <GdbArch as Arch>::RegId,
         data: &[u8],
     ) -> Result<(), Self::Error>;
 
     /// Make the next vCPU's run single-step.
-    fn enable_singlestep(vcpu: &T) -> Result<(), Self::Error>;
+    fn enable_singlestep(vcpu: &dyn VcpuArch) -> Result<(), Self::Error>;
 
     /// Get maximum number of hardware breakpoints.
-    fn get_max_hw_breakpoints(vcpu: &T) -> Result<usize, Self::Error>;
+    fn get_max_hw_breakpoints(vcpu: &dyn VcpuArch) -> Result<usize, Self::Error>;
 
     /// Set hardware breakpoints at the given addresses.
-    fn set_hw_breakpoints(vcpu: &T, breakpoints: &[GuestAddress]) -> Result<(), Self::Error>;
+    fn set_hw_breakpoints(
+        vcpu: &dyn VcpuArch,
+        breakpoints: &[GuestAddress],
+    ) -> Result<(), Self::Error>;
 }
 
 /// Errors for device manager.
@@ -850,8 +846,8 @@ pub enum DeviceRegistrationError {
 }
 
 /// Config a PCI device for used by this vm.
-pub fn configure_pci_device<V: VmArch, Vcpu: VcpuArch>(
-    linux: &mut RunnableLinuxVm<V, Vcpu>,
+pub fn configure_pci_device(
+    linux: &mut RunnableLinuxVm,
     mut device: Box<dyn PciDevice>,
     #[cfg(any(target_os = "android", target_os = "linux"))] jail: Option<Minijail>,
     resources: &mut SystemAllocator,
@@ -900,7 +896,6 @@ pub fn configure_pci_device<V: VmArch, Vcpu: VcpuArch>(
 
         linux
             .irq_chip
-            .as_irq_chip_mut()
             .register_level_irq_event(gsi, &intx_event, IrqEventSource::from_device(&device))
             .map_err(DeviceRegistrationError::RegisterIrqfd)?;
     }
@@ -1071,13 +1066,13 @@ pub fn assign_pci_addresses(
 /// Creates a root PCI device for use by this Vm.
 pub fn generate_pci_root(
     mut devices: Vec<(Box<dyn PciDevice>, Option<Minijail>)>,
-    irq_chip: &mut dyn IrqChip,
+    irq_chip: &dyn IrqChip,
     mmio_bus: Arc<Bus>,
     mmio_base: GuestAddress,
     mmio_register_bit_num: usize,
     io_bus: Arc<Bus>,
     resources: &mut SystemAllocator,
-    vm: &mut impl Vm,
+    mut vm: &dyn Vm,
     max_irqs: usize,
     vcfg_base: Option<u64>,
     #[cfg(feature = "swap")] swap_controller: &mut Option<swap::SwapController>,
@@ -1278,7 +1273,7 @@ pub fn generate_pci_root(
             device.on_sandboxed();
             Arc::new(Mutex::new(device))
         };
-        root.add_device(address, arced_dev.clone(), vm)
+        root.add_device(address, arced_dev.clone(), &mut vm)
             .map_err(DeviceRegistrationError::PciRootAddDevice)?;
         for range in &ranges {
             mmio_bus

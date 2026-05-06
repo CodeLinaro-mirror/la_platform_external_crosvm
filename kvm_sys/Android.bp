@@ -28,7 +28,6 @@ rust_test {
     edition: "2021",
     rustlibs: [
         "libbase_rust",
-        "libdata_model",
         "libkvm_sys",
         "liblibc",
         "libzerocopy",
@@ -46,7 +45,6 @@ rust_library {
     edition: "2021",
     rustlibs: [
         "libbase_rust",
-        "libdata_model",
         "liblibc",
         "libzerocopy",
     ],

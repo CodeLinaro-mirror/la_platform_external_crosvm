@@ -26,10 +26,7 @@ rust_test {
         unit_test: true,
     },
     edition: "2021",
-    rustlibs: [
-        "liblibc",
-        "libthiserror",
-    ],
+    rustlibs: ["libthiserror"],
     proc_macros: ["libremain"],
 }
 
@@ -42,10 +39,7 @@ rust_library {
     cargo_pkg_version: "0.1.0",
     crate_root: "src/kernel_cmdline.rs",
     edition: "2021",
-    rustlibs: [
-        "liblibc",
-        "libthiserror",
-    ],
+    rustlibs: ["libthiserror"],
     proc_macros: ["libremain"],
     apex_available: ["com.android.virt"],
 }

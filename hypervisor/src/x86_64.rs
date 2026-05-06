@@ -8,6 +8,7 @@ use std::arch::x86_64::__cpuid;
 use std::arch::x86_64::_rdtsc;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use anyhow::Context;
 use base::custom_serde::deserialize_seq_to_arr;
@@ -16,7 +17,6 @@ use base::error;
 use base::warn;
 use base::Result;
 use bit_field::*;
-use downcast_rs::impl_downcast;
 use libc::c_void;
 use serde::Deserialize;
 use serde::Serialize;
@@ -59,7 +59,7 @@ pub trait VmX86_64: Vm {
     fn get_hypervisor(&self) -> &dyn HypervisorX86_64;
 
     /// Create a Vcpu with the specified Vcpu ID.
-    fn create_vcpu(&self, id: usize) -> Result<Box<dyn VcpuX86_64>>;
+    fn create_vcpu(&self, id: usize) -> Result<Arc<dyn VcpuX86_64>>;
 
     /// Sets the address of the three-page region in the VM's address space.
     fn set_tss_addr(&self, addr: GuestAddress) -> Result<()>;
@@ -70,8 +70,7 @@ pub trait VmX86_64: Vm {
     /// Load pVM firmware for the VM, creating a memslot for it as needed.
     ///
     /// Only works on protected VMs (i.e. those with vm_type == KVM_X86_PKVM_PROTECTED_VM).
-    fn load_protected_vm_firmware(&mut self, fw_addr: GuestAddress, fw_max_size: u64)
-        -> Result<()>;
+    fn load_protected_vm_firmware(&self, fw_addr: GuestAddress, fw_max_size: u64) -> Result<()>;
 }
 
 /// A wrapper around creating and using a VCPU on x86_64.
@@ -162,7 +161,7 @@ pub trait VcpuX86_64: Vcpu {
     /// This function should be called after `Vcpu::run` returns `VcpuExit::Cpuid`, and `entry`
     /// should represent the result of emulating the CPUID instruction. The `handle_cpuid` function
     /// will then set the appropriate registers on the vcpu.
-    fn handle_cpuid(&mut self, entry: &CpuIdEntry) -> Result<()>;
+    fn handle_cpuid(&self, entry: &CpuIdEntry) -> Result<()>;
 
     /// Gets the guest->host TSC offset.
     ///
@@ -243,7 +242,7 @@ pub trait VcpuX86_64: Vcpu {
     }
 
     fn restore(
-        &mut self,
+        &self,
         snapshot: &VcpuSnapshot,
         host_tsc_reference_moment: u64,
     ) -> anyhow::Result<()> {
@@ -312,8 +311,6 @@ pub struct VcpuSnapshot {
     hypervisor_data: AnySnapshot,
     tsc_offset: u64,
 }
-
-impl_downcast!(VcpuX86_64);
 
 // TSC MSR
 pub const MSR_IA32_TSC: u32 = 0x00000010;

@@ -23,9 +23,7 @@ rust_library {
     edition: "2021",
     rustlibs: [
         "libanyhow",
-        "libbase_rust",
         "libserde",
-        "libserde_json",
         "libzeroize",
     ],
     apex_available: ["com.android.virt"],

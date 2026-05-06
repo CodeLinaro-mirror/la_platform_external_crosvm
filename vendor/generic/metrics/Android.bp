@@ -23,7 +23,6 @@ rust_library {
     edition: "2021",
     features: ["default"],
     rustlibs: [
-        "libanyhow",
         "libbase_rust",
         "libmetrics_events",
     ],

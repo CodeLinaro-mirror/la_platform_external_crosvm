@@ -1,8 +1,7 @@
 diff --git a/disk/Android.bp b/disk/Android.bp
-index 2e17055056..454dc4dc1a 100644
 --- a/disk/Android.bp
 +++ b/disk/Android.bp
-@@ -28,20 +28,25 @@ rust_test {
+@@ -28,19 +28,24 @@
      edition: "2021",
      features: [
          "android-sparse",
@@ -20,7 +19,6 @@ index 2e17055056..454dc4dc1a 100644
          "liblibc",
 +        "libprotobuf", // Added manually
 +        "libprotos", // Added manually
-         "libserde",
          "libsync_rust",
          "libtempfile",
          "libthiserror",
@@ -28,7 +26,7 @@ index 2e17055056..454dc4dc1a 100644
          "libvm_memory",
          "libzerocopy",
      ],
-@@ -62,19 +67,24 @@ rust_library {
+@@ -61,18 +66,23 @@
      edition: "2021",
      features: [
          "android-sparse",
@@ -46,14 +44,13 @@ index 2e17055056..454dc4dc1a 100644
          "liblibc",
 +        "libprotobuf", // Added manually
 +        "libprotos", // Added manually
-         "libserde",
          "libsync_rust",
          "libthiserror",
 +        "libuuid", // Added manually
          "libvm_memory",
          "libzerocopy",
      ],
-@@ -95,18 +105,25 @@ rust_library {
+@@ -93,17 +103,24 @@
      cargo_pkg_version: "0.1.0",
      crate_root: "src/disk.rs",
      edition: "2021",
@@ -73,7 +70,6 @@ index 2e17055056..454dc4dc1a 100644
          "liblibc",
 +        "libprotobuf", // Added manually
 +        "libprotos", // Added manually
-         "libserde",
          "libsync_rust",
          "libthiserror",
 +        "libuuid", // Added manually

@@ -31,7 +31,6 @@ rust_library {
         "libmetrics",
         "libnum_cpus",
         "libserde",
-        "libserde_json",
         "libsync_rust",
         "libthiserror",
         "libvm_memory",

@@ -42,7 +42,6 @@ rust_test {
         "liblibc",
         "libprotobuf", // Added manually
         "libprotos", // Added manually
-        "libserde",
         "libsync_rust",
         "libtempfile",
         "libthiserror",
@@ -81,7 +80,6 @@ rust_library {
         "liblibc",
         "libprotobuf", // Added manually
         "libprotos", // Added manually
-        "libserde",
         "libsync_rust",
         "libthiserror",
         "libuuid", // Added manually
@@ -120,7 +118,6 @@ rust_library {
         "liblibc",
         "libprotobuf", // Added manually
         "libprotos", // Added manually
-        "libserde",
         "libsync_rust",
         "libthiserror",
         "libuuid", // Added manually

@@ -68,14 +68,6 @@ fn create_vm() {
 }
 
 #[test]
-fn clone_vm() {
-    let kvm = Kvm::new().unwrap();
-    let gm = GuestMemory::new(&[(GuestAddress(0), pagesize() as u64)]).unwrap();
-    let vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
-    vm.try_clone().unwrap();
-}
-
-#[test]
 fn send_vm() {
     let kvm = Kvm::new().unwrap();
     let gm = GuestMemory::new(&[(GuestAddress(0), pagesize() as u64)]).unwrap();
@@ -123,7 +115,7 @@ fn add_memory() {
         (GuestAddress(pagesize() as u64 * 5), pagesize() as u64 * 5),
     ])
     .unwrap();
-    let mut vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
+    let vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
     let mem_size = 0x1000;
     let mem = MemoryMappingBuilder::new(mem_size).build().unwrap();
     vm.add_memory_region(
@@ -149,7 +141,7 @@ fn add_memory() {
 fn add_memory_ro() {
     let kvm = Kvm::new().unwrap();
     let gm = GuestMemory::new(&[(GuestAddress(0), pagesize() as u64)]).unwrap();
-    let mut vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
+    let vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
     let mem_size = 0x1000;
     let mem = MemoryMappingBuilder::new(mem_size).build().unwrap();
     vm.add_memory_region(
@@ -166,7 +158,7 @@ fn add_memory_ro() {
 fn remove_memory() {
     let kvm = Kvm::new().unwrap();
     let gm = GuestMemory::new(&[(GuestAddress(0), pagesize() as u64)]).unwrap();
-    let mut vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
+    let vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
     let mem_size = 0x1000;
     let mem = MemoryMappingBuilder::new(mem_size).build().unwrap();
     let mem_ptr = mem.as_ptr();
@@ -188,7 +180,7 @@ fn remove_memory() {
 fn remove_invalid_memory() {
     let kvm = Kvm::new().unwrap();
     let gm = GuestMemory::new(&[(GuestAddress(0), pagesize() as u64)]).unwrap();
-    let mut vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
+    let vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
     assert!(vm.remove_memory_region(0).is_err());
 }
 
@@ -196,7 +188,7 @@ fn remove_invalid_memory() {
 fn overlap_memory() {
     let kvm = Kvm::new().unwrap();
     let gm = GuestMemory::new(&[(GuestAddress(0), 0x10 * pagesize() as u64)]).unwrap();
-    let mut vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
+    let vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
     let mem_size = 2 * pagesize();
     let mem = MemoryMappingBuilder::new(mem_size).build().unwrap();
     assert!(vm
@@ -218,7 +210,7 @@ fn sync_memory() {
         (GuestAddress(5 * pagesize() as u64), 5 * pagesize() as u64),
     ])
     .unwrap();
-    let mut vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
+    let vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
     let mem_size = pagesize();
     let mem = MemoryMappingArena::new(mem_size).unwrap();
     let slot = vm
@@ -292,32 +284,40 @@ fn irqfd_resample() {
 fn register_ioevent() {
     let kvm = Kvm::new().unwrap();
     let gm = GuestMemory::new(&[(GuestAddress(0), pagesize() as u64)]).unwrap();
-    let mut vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
+    let vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
     let evtfd = Event::new().unwrap();
-    vm.register_ioevent(&evtfd, IoEventAddress::Pio(0xf4), Datamatch::AnyLength)
-        .unwrap();
-    vm.register_ioevent(&evtfd, IoEventAddress::Mmio(0x1000), Datamatch::AnyLength)
-        .unwrap();
     vm.register_ioevent(
-        &evtfd,
+        evtfd.try_clone().unwrap(),
+        IoEventAddress::Pio(0xf4),
+        Datamatch::AnyLength,
+    )
+    .unwrap();
+    vm.register_ioevent(
+        evtfd.try_clone().unwrap(),
+        IoEventAddress::Mmio(0x1000),
+        Datamatch::AnyLength,
+    )
+    .unwrap();
+    vm.register_ioevent(
+        evtfd.try_clone().unwrap(),
         IoEventAddress::Pio(0xc1),
         Datamatch::U8(Some(0x7fu8)),
     )
     .unwrap();
     vm.register_ioevent(
-        &evtfd,
+        evtfd.try_clone().unwrap(),
         IoEventAddress::Pio(0xc2),
         Datamatch::U16(Some(0x1337u16)),
     )
     .unwrap();
     vm.register_ioevent(
-        &evtfd,
+        evtfd.try_clone().unwrap(),
         IoEventAddress::Pio(0xc4),
         Datamatch::U32(Some(0xdeadbeefu32)),
     )
     .unwrap();
     vm.register_ioevent(
-        &evtfd,
+        evtfd,
         IoEventAddress::Pio(0xc8),
         Datamatch::U64(Some(0xdeadbeefdeadbeefu64)),
     )
@@ -328,24 +328,40 @@ fn register_ioevent() {
 fn unregister_ioevent() {
     let kvm = Kvm::new().unwrap();
     let gm = GuestMemory::new(&[(GuestAddress(0), pagesize() as u64)]).unwrap();
-    let mut vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
+    let vm = KvmVm::new(&kvm, gm, Default::default()).unwrap();
     let evtfd = Event::new().unwrap();
-    vm.register_ioevent(&evtfd, IoEventAddress::Pio(0xf4), Datamatch::AnyLength)
-        .unwrap();
-    vm.register_ioevent(&evtfd, IoEventAddress::Mmio(0x1000), Datamatch::AnyLength)
-        .unwrap();
     vm.register_ioevent(
-        &evtfd,
+        evtfd.try_clone().unwrap(),
+        IoEventAddress::Pio(0xf4),
+        Datamatch::AnyLength,
+    )
+    .unwrap();
+    vm.register_ioevent(
+        evtfd.try_clone().unwrap(),
+        IoEventAddress::Mmio(0x1000),
+        Datamatch::AnyLength,
+    )
+    .unwrap();
+    vm.register_ioevent(
+        evtfd.try_clone().unwrap(),
         IoEventAddress::Mmio(0x1004),
         Datamatch::U8(Some(0x7fu8)),
     )
     .unwrap();
-    vm.unregister_ioevent(&evtfd, IoEventAddress::Pio(0xf4), Datamatch::AnyLength)
-        .unwrap();
-    vm.unregister_ioevent(&evtfd, IoEventAddress::Mmio(0x1000), Datamatch::AnyLength)
-        .unwrap();
     vm.unregister_ioevent(
-        &evtfd,
+        evtfd.try_clone().unwrap(),
+        IoEventAddress::Pio(0xf4),
+        Datamatch::AnyLength,
+    )
+    .unwrap();
+    vm.unregister_ioevent(
+        evtfd.try_clone().unwrap(),
+        IoEventAddress::Mmio(0x1000),
+        Datamatch::AnyLength,
+    )
+    .unwrap();
+    vm.unregister_ioevent(
+        evtfd,
         IoEventAddress::Mmio(0x1004),
         Datamatch::U8(Some(0x7fu8)),
     )

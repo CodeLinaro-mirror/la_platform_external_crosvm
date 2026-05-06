@@ -34,7 +34,6 @@ rust_test {
     rustlibs: [
         "libbase_rust",
         "libdata_model",
-        "liblibc",
         "liblz4_flex",
         "libresources",
         "libtempfile",
@@ -63,7 +62,6 @@ rust_library {
     rustlibs: [
         "libbase_rust",
         "libdata_model",
-        "liblibc",
         "liblz4_flex",
         "libresources",
         "libthiserror",

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -178,24 +179,24 @@ pub(super) fn push_triggers<'a>(
     }
 }
 
-pub(super) fn handle_received_token<'a, V: VmArch + 'static, Vcpu: VcpuArch + 'static, F>(
+pub(super) fn handle_received_token<'a, F>(
     token: &Token,
     _anti_tamper_main_thread_tube: &Option<ProtoTube>,
     #[cfg(feature = "balloon")] _balloon_tube: Option<&mut BalloonTube>,
     _control_tubes: &BTreeMap<usize, SharedTaggedControlTube>,
-    _guest_os: &mut RunnableLinuxVm<V, Vcpu>,
+    _guest_os: &mut RunnableLinuxVm,
     _ipc_main_loop_tube: Option<&Tube>,
     _memory_size_mb: u64,
     _proto_main_loop_tube: Option<&ProtoTube>,
     #[cfg(feature = "pvclock")] _pvclock_host_tube: &Option<Tube>,
     _run_mode_arc: &VcpuRunMode,
     _service_vm_state: &mut ServiceVmState,
-    _vcpu_boxes: &Mutex<Vec<Box<dyn VcpuArch>>>,
+    _vcpu_boxes: &Mutex<Vec<Arc<dyn VcpuArch>>>,
     _virtio_snd_host_mute_tube: &mut [Tube],
     _execute_vm_request: F,
 ) -> Option<VmRunMode>
 where
-    F: FnMut(VmRequest, &'a mut RunnableLinuxVm<V, Vcpu>) -> (VmResponse, Option<VmRunMode>),
+    F: FnMut(VmRequest, &'a mut RunnableLinuxVm) -> (VmResponse, Option<VmRunMode>),
 {
     panic!("Received an unrecognized shared token to product specific handler: {token:?}")
 }

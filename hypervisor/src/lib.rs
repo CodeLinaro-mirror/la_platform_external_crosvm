@@ -44,6 +44,28 @@ pub use crate::riscv64::*;
 #[cfg(target_arch = "x86_64")]
 pub use crate::x86_64::*;
 
+cfg_if::cfg_if! {
+    if #[cfg(target_arch = "aarch64")] {
+        pub use CpuConfigAArch64 as CpuConfigArch;
+        pub use Hypervisor as HypervisorArch;
+        pub use VcpuAArch64 as VcpuArch;
+        pub use VcpuInitAArch64 as VcpuInitArch;
+        pub use VmAArch64 as VmArch;
+    } else if #[cfg(target_arch = "riscv64")] {
+        pub use CpuConfigRiscv64 as CpuConfigArch;
+        pub use Hypervisor as HypervisorArch;
+        pub use VcpuInitRiscv64 as VcpuInitArch;
+        pub use VcpuRiscv64 as VcpuArch;
+        pub use VmRiscv64 as VmArch;
+    } else if #[cfg(target_arch = "x86_64")] {
+        pub use CpuConfigX86_64 as CpuConfigArch;
+        pub use HypervisorX86_64 as HypervisorArch;
+        pub use VcpuInitX86_64 as VcpuInitArch;
+        pub use VcpuX86_64 as VcpuArch;
+        pub use VmX86_64 as VmArch;
+    }
+}
+
 /// An index in the list of guest-mapped memory regions.
 pub type MemSlot = u32;
 
@@ -117,12 +139,7 @@ pub trait Hypervisor: Send {
 }
 
 /// A wrapper for using a VM and getting/setting its state.
-pub trait Vm: Send {
-    /// Makes a shallow clone of this `Vm`.
-    fn try_clone(&self) -> Result<Self>
-    where
-        Self: Sized;
-
+pub trait Vm: Send + Sync {
     /// Makes a shallow clone of the fd of this `Vm`.
     fn try_clone_descriptor(&self) -> Result<SafeDescriptor>;
 
@@ -168,7 +185,7 @@ pub trait Vm: Send {
     /// access. Setting this attribute would allow hypervisor to adjust guest mem control to ensure
     /// synchronized guest access in noncoherent DMA case.
     fn add_memory_region(
-        &mut self,
+        &self,
         guest_addr: GuestAddress,
         mem_region: Box<dyn MappedRegion>,
         read_only: bool,
@@ -178,14 +195,14 @@ pub trait Vm: Send {
 
     /// Does a synchronous msync of the memory mapped at `slot`, syncing `size` bytes starting at
     /// `offset` from the start of the region.  `offset` must be page aligned.
-    fn msync_memory_region(&mut self, slot: MemSlot, offset: usize, size: usize) -> Result<()>;
+    fn msync_memory_region(&self, slot: MemSlot, offset: usize, size: usize) -> Result<()>;
 
     /// Gives a MADV_PAGEOUT advice to the memory region mapped at `slot`, with the address range
     /// starting at `offset` from the start of the region, and with size `size`. `offset`
     /// must be page aligned.
     #[cfg(any(target_os = "android", target_os = "linux"))]
     fn madvise_pageout_memory_region(
-        &mut self,
+        &self,
         slot: MemSlot,
         offset: usize,
         size: usize,
@@ -195,15 +212,11 @@ pub trait Vm: Send {
     /// starting at `offset` from the start of the region, and with size `size`. `offset`
     /// must be page aligned.
     #[cfg(any(target_os = "android", target_os = "linux"))]
-    fn madvise_remove_memory_region(
-        &mut self,
-        slot: MemSlot,
-        offset: usize,
-        size: usize,
-    ) -> Result<()>;
+    fn madvise_remove_memory_region(&self, slot: MemSlot, offset: usize, size: usize)
+        -> Result<()>;
 
     /// Removes and drops the `UserMemoryRegion` that was previously added at the given slot.
-    fn remove_memory_region(&mut self, slot: MemSlot) -> Result<Box<dyn MappedRegion>>;
+    fn remove_memory_region(&self, slot: MemSlot) -> Result<Box<dyn MappedRegion>>;
 
     /// Creates an emulated device.
     fn create_device(&self, kind: DeviceKind) -> Result<SafeDescriptor>;
@@ -225,8 +238,8 @@ pub trait Vm: Send {
     /// In all cases where `evt` is signaled, the ordinary vmexit to userspace that would be
     /// triggered is prevented.
     fn register_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()>;
@@ -236,8 +249,8 @@ pub trait Vm: Send {
     /// The `evt`, `addr`, and `datamatch` set must be the same as the ones passed into
     /// `register_ioevent`.
     fn unregister_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()>;
@@ -267,7 +280,7 @@ pub trait Vm: Send {
     /// * `fd_offset` - Offset in bytes from the beginning of `fd` to start the mmap.
     /// * `prot` - Protection (e.g. readable/writable) of the memory region.
     fn add_fd_mapping(
-        &mut self,
+        &self,
         slot: u32,
         offset: usize,
         size: usize,
@@ -277,16 +290,16 @@ pub trait Vm: Send {
     ) -> Result<()>;
 
     /// Remove `size`-byte mapping starting at `offset`.
-    fn remove_mapping(&mut self, slot: u32, offset: usize, size: usize) -> Result<()>;
+    fn remove_mapping(&self, slot: u32, offset: usize, size: usize) -> Result<()>;
 
     /// Events from virtio-balloon that affect the state for guest memory and host memory.
-    fn handle_balloon_event(&mut self, event: BalloonEvent) -> Result<()>;
+    fn handle_balloon_event(&self, event: BalloonEvent) -> Result<()>;
 
     /// Registers with the hypervisor for CrosVM to handle any guest hypercall in the range.
-    fn enable_hypercalls(&mut self, nr: u64, count: usize) -> Result<()>;
+    fn enable_hypercalls(&self, nr: u64, count: usize) -> Result<()>;
 
     /// Registers with the hypervisor for CrosVM to handle the guest hypercall.
-    fn enable_hypercall(&mut self, nr: u64) -> Result<()> {
+    fn enable_hypercall(&self, nr: u64) -> Result<()> {
         self.enable_hypercalls(nr, 1)
     }
 }
@@ -381,17 +394,9 @@ pub(crate) trait VcpuSignalHandleInner {
 
 /// A virtual CPU holding a virtualized hardware thread's state, such as registers and interrupt
 /// state, which may be used to execute virtual machines.
-pub trait Vcpu: downcast_rs::DowncastSync {
-    /// Makes a shallow clone of this `Vcpu`.
-    fn try_clone(&self) -> Result<Self>
-    where
-        Self: Sized;
-
-    /// Casts this architecture specific trait object to the base trait object `Vcpu`.
-    fn as_vcpu(&self) -> &dyn Vcpu;
-
+pub trait Vcpu: std::any::Any + Send + Sync {
     /// Runs the VCPU until it exits, returning the reason for the exit.
-    fn run(&mut self) -> Result<VcpuExit>;
+    fn run(&self) -> Result<VcpuExit>;
 
     /// Returns the vcpu id.
     fn id(&self) -> usize;
@@ -447,8 +452,6 @@ pub trait Vcpu: downcast_rs::DowncastSync {
     /// allocated as the kernel expects, and that mutable pointers are owned.
     unsafe fn enable_raw_capability(&self, cap: u32, args: &[u64; 4]) -> Result<()>;
 }
-
-downcast_rs::impl_downcast!(sync Vcpu);
 
 /// An address either in programmable I/O space or in memory mapped I/O space.
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, std::hash::Hash)]

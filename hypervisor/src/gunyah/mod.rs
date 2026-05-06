@@ -217,10 +217,10 @@ pub struct GunyahVm {
     vm_id: Option<u16>,
     pas_id: Option<u32>,
     guest_mem: GuestMemory,
-    mem_regions: Arc<Mutex<BTreeMap<MemSlot, (Box<dyn MappedRegion>, GuestAddress)>>>,
+    mem_regions: Mutex<BTreeMap<MemSlot, (Box<dyn MappedRegion>, GuestAddress)>>,
     /// A min heap of MemSlot numbers that were used and then removed and can now be re-used
-    mem_slot_gaps: Arc<Mutex<BinaryHeap<Reverse<MemSlot>>>>,
-    routes: Arc<Mutex<HashSet<GunyahIrqRoute>>>,
+    mem_slot_gaps: Mutex<BinaryHeap<Reverse<MemSlot>>>,
+    routes: Mutex<HashSet<GunyahIrqRoute>>,
     hv_cfg: crate::Config,
 }
 
@@ -320,9 +320,9 @@ impl GunyahVm {
             vm_id,
             pas_id,
             guest_mem,
-            mem_regions: Arc::new(Mutex::new(BTreeMap::new())),
-            mem_slot_gaps: Arc::new(Mutex::new(BinaryHeap::new())),
-            routes: Arc::new(Mutex::new(HashSet::new())),
+            mem_regions: Default::default(),
+            mem_slot_gaps: Default::default(),
+            routes: Default::default(),
             hv_cfg: cfg,
         })
     }
@@ -392,7 +392,6 @@ impl GunyahVm {
             .map_err(|_| Error::new(ENOSPC))?;
 
         Ok(GunyahVcpu {
-            vm: self.vm.try_clone()?,
             vcpu,
             id,
             run_mmap: Arc::new(run_mmap),
@@ -447,23 +446,6 @@ impl GunyahVm {
         } else {
             errno_result()
         }
-    }
-
-    pub fn try_clone(&self) -> Result<Self>
-    where
-        Self: Sized,
-    {
-        Ok(GunyahVm {
-            gh: self.gh.try_clone()?,
-            vm: self.vm.try_clone()?,
-            vm_id: self.vm_id,
-            pas_id: self.pas_id,
-            guest_mem: self.guest_mem.clone(),
-            mem_regions: self.mem_regions.clone(),
-            mem_slot_gaps: self.mem_slot_gaps.clone(),
-            routes: self.routes.clone(),
-            hv_cfg: self.hv_cfg,
-        })
     }
 
     fn set_dtb_config(&self, fdt_address: GuestAddress, fdt_size: usize) -> Result<()> {
@@ -558,23 +540,6 @@ impl GunyahVm {
 }
 
 impl Vm for GunyahVm {
-    fn try_clone(&self) -> Result<Self>
-    where
-        Self: Sized,
-    {
-        Ok(GunyahVm {
-            gh: self.gh.try_clone()?,
-            vm: self.vm.try_clone()?,
-            vm_id: self.vm_id,
-            pas_id: self.pas_id,
-            guest_mem: self.guest_mem.clone(),
-            mem_regions: self.mem_regions.clone(),
-            mem_slot_gaps: self.mem_slot_gaps.clone(),
-            routes: self.routes.clone(),
-            hv_cfg: self.hv_cfg,
-        })
-    }
-
     fn try_clone_descriptor(&self) -> Result<SafeDescriptor> {
         error!("try_clone_descriptor hasn't been tested on gunyah, returning -ENOTSUP");
         Err(Error::new(ENOTSUP))
@@ -611,7 +576,7 @@ impl Vm for GunyahVm {
     }
 
     fn add_memory_region(
-        &mut self,
+        &self,
         guest_addr: GuestAddress,
         mem_region: Box<dyn MappedRegion>,
         read_only: bool,
@@ -656,7 +621,7 @@ impl Vm for GunyahVm {
         Ok(slot)
     }
 
-    fn msync_memory_region(&mut self, slot: MemSlot, offset: usize, size: usize) -> Result<()> {
+    fn msync_memory_region(&self, slot: MemSlot, offset: usize, size: usize) -> Result<()> {
         let mut regions = self.mem_regions.lock();
         let (mem, _) = regions.get_mut(&slot).ok_or_else(|| Error::new(ENOENT))?;
 
@@ -669,7 +634,7 @@ impl Vm for GunyahVm {
     }
 
     fn madvise_pageout_memory_region(
-        &mut self,
+        &self,
         _slot: MemSlot,
         _offset: usize,
         _size: usize,
@@ -678,7 +643,7 @@ impl Vm for GunyahVm {
     }
 
     fn madvise_remove_memory_region(
-        &mut self,
+        &self,
         _slot: MemSlot,
         _offset: usize,
         _size: usize,
@@ -686,7 +651,7 @@ impl Vm for GunyahVm {
         Err(Error::new(ENOTSUP))
     }
 
-    fn remove_memory_region(&mut self, _slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
+    fn remove_memory_region(&self, _slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
         unimplemented!()
     }
 
@@ -699,8 +664,8 @@ impl Vm for GunyahVm {
     }
 
     fn register_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()> {
@@ -760,8 +725,8 @@ impl Vm for GunyahVm {
     }
 
     fn unregister_ioevent(
-        &mut self,
-        _evt: &Event,
+        &self,
+        _evt: Event,
         addr: IoEventAddress,
         _datamatch: Datamatch,
     ) -> Result<()> {
@@ -795,7 +760,7 @@ impl Vm for GunyahVm {
         Ok(())
     }
 
-    fn enable_hypercalls(&mut self, _nr: u64, _count: usize) -> Result<()> {
+    fn enable_hypercalls(&self, _nr: u64, _count: usize) -> Result<()> {
         unimplemented!()
     }
 
@@ -808,7 +773,7 @@ impl Vm for GunyahVm {
     }
 
     fn add_fd_mapping(
-        &mut self,
+        &self,
         slot: u32,
         offset: usize,
         size: usize,
@@ -826,7 +791,7 @@ impl Vm for GunyahVm {
         }
     }
 
-    fn remove_mapping(&mut self, slot: u32, offset: usize, size: usize) -> Result<()> {
+    fn remove_mapping(&self, slot: u32, offset: usize, size: usize) -> Result<()> {
         let mut regions = self.mem_regions.lock();
         let (region, _) = regions.get_mut(&slot).ok_or_else(|| Error::new(EINVAL))?;
 
@@ -837,7 +802,7 @@ impl Vm for GunyahVm {
         }
     }
 
-    fn handle_balloon_event(&mut self, event: BalloonEvent) -> Result<()> {
+    fn handle_balloon_event(&self, event: BalloonEvent) -> Result<()> {
         match event {
             BalloonEvent::Inflate(m) => self.handle_inflate(m.guest_address, m.size),
             BalloonEvent::Deflate(_) => Ok(()),
@@ -856,7 +821,6 @@ const GH_RM_EXIT_TYPE_ASYNC_EXT_ABORT: u16 = 6;
 const GH_RM_EXIT_TYPE_VM_FORCE_STOPPED: u16 = 7;
 
 pub struct GunyahVcpu {
-    vm: SafeDescriptor,
     vcpu: File,
     id: usize,
     run_mmap: Arc<MemoryMapping>,
@@ -884,25 +848,7 @@ impl AsRawDescriptor for GunyahVcpu {
 }
 
 impl Vcpu for GunyahVcpu {
-    fn try_clone(&self) -> Result<Self>
-    where
-        Self: Sized,
-    {
-        let vcpu = self.vcpu.try_clone()?;
-
-        Ok(GunyahVcpu {
-            vm: self.vm.try_clone()?,
-            vcpu,
-            id: self.id,
-            run_mmap: self.run_mmap.clone(),
-        })
-    }
-
-    fn as_vcpu(&self) -> &dyn Vcpu {
-        self
-    }
-
-    fn run(&mut self) -> Result<VcpuExit> {
+    fn run(&self) -> Result<VcpuExit> {
         // SAFETY:
         // Safe because we know our file is a VCPU fd and we verify the return result.
         let ret = unsafe { ioctl(self, GH_VCPU_RUN) };

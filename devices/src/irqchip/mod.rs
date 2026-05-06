@@ -3,13 +3,13 @@
 // found in the LICENSE file.
 
 use std::marker::Send;
-use std::marker::Sized;
+use std::sync::Arc;
 
 use base::Event;
 use base::Result;
 use hypervisor::IrqRoute;
 use hypervisor::MPState;
-use hypervisor::Vcpu;
+use hypervisor::VcpuArch;
 use resources::SystemAllocator;
 use serde::Deserialize;
 use serde::Serialize;
@@ -114,39 +114,39 @@ impl IrqEventSource {
 ///
 /// This trait is generic over a Vcpu type because some IrqChip implementations can support
 /// multiple hypervisors with a single implementation.
-pub trait IrqChip: Send {
+pub trait IrqChip: Send + Sync {
     /// Add a vcpu to the irq chip.
-    fn add_vcpu(&mut self, vcpu_id: usize, vcpu: &dyn Vcpu) -> Result<()>;
+    fn add_vcpu(&self, vcpu_id: usize, vcpu: Arc<dyn VcpuArch>) -> Result<()>;
 
     /// Register an event with edge-trigger semantic that can trigger an interrupt for a particular
     /// GSI.
     fn register_edge_irq_event(
-        &mut self,
+        &self,
         irq: u32,
         irq_event: &IrqEdgeEvent,
         source: IrqEventSource,
     ) -> Result<Option<IrqEventIndex>>;
 
     /// Unregister an event with edge-trigger semantic for a particular GSI.
-    fn unregister_edge_irq_event(&mut self, irq: u32, irq_event: &IrqEdgeEvent) -> Result<()>;
+    fn unregister_edge_irq_event(&self, irq: u32, irq_event: &IrqEdgeEvent) -> Result<()>;
 
     /// Register an event with level-trigger semantic that can trigger an interrupt for a particular
     /// GSI.
     fn register_level_irq_event(
-        &mut self,
+        &self,
         irq: u32,
         irq_event: &IrqLevelEvent,
         source: IrqEventSource,
     ) -> Result<Option<IrqEventIndex>>;
 
     /// Unregister an event with level-trigger semantic for a particular GSI.
-    fn unregister_level_irq_event(&mut self, irq: u32, irq_event: &IrqLevelEvent) -> Result<()>;
+    fn unregister_level_irq_event(&self, irq: u32, irq_event: &IrqLevelEvent) -> Result<()>;
 
     /// Route an IRQ line to an interrupt controller, or to a particular MSI vector.
-    fn route_irq(&mut self, route: IrqRoute) -> Result<()>;
+    fn route_irq(&self, route: IrqRoute) -> Result<()>;
 
     /// Replace all irq routes with the supplied routes
-    fn set_irq_routes(&mut self, routes: &[IrqRoute]) -> Result<()>;
+    fn set_irq_routes(&self, routes: &[IrqRoute]) -> Result<()>;
 
     /// Return a vector of all registered irq numbers and their associated events and event
     /// sources. These should be used by the main thread to wait for irq events.
@@ -154,19 +154,19 @@ pub trait IrqChip: Send {
 
     /// Either assert or deassert an IRQ line.  Sends to either an interrupt controller, or does
     /// a send_msi if the irq is associated with an MSI.
-    fn service_irq(&mut self, irq: u32, level: bool) -> Result<()>;
+    fn service_irq(&self, irq: u32, level: bool) -> Result<()>;
 
     /// Service an IRQ event by asserting then deasserting an IRQ line. The associated Event
     /// that triggered the irq event will be read from. If the irq is associated with a resample
     /// Event, then the deassert will only happen after an EOI is broadcast for a vector
     /// associated with the irq line.
-    fn service_irq_event(&mut self, event_index: IrqEventIndex) -> Result<()>;
+    fn service_irq_event(&self, event_index: IrqEventIndex) -> Result<()>;
 
     /// Broadcast an end of interrupt.
     fn broadcast_eoi(&self, vector: u8) -> Result<()>;
 
     /// Injects any pending interrupts for `vcpu`.
-    fn inject_interrupts(&self, vcpu: &dyn Vcpu) -> Result<()>;
+    fn inject_interrupts(&self, vcpu: &dyn VcpuArch) -> Result<()>;
 
     /// Notifies the irq chip that the specified VCPU has executed a halt instruction.
     fn halted(&self, vcpu_id: usize);
@@ -174,7 +174,7 @@ pub trait IrqChip: Send {
     /// Blocks until `vcpu` is in a runnable state or until interrupted by
     /// `IrqChip::kick_halted_vcpus`.  Returns `VcpuRunState::Runnable if vcpu is runnable, or
     /// `VcpuRunState::Interrupted` if the wait was interrupted.
-    fn wait_until_runnable(&self, vcpu: &dyn Vcpu) -> Result<VcpuRunState>;
+    fn wait_until_runnable(&self, vcpu: &dyn VcpuArch) -> Result<VcpuRunState>;
 
     /// Makes unrunnable VCPUs return immediately from `wait_until_runnable`.
     /// For UserspaceIrqChip, every vcpu gets kicked so its current or next call to
@@ -186,24 +186,19 @@ pub trait IrqChip: Send {
     fn get_mp_state(&self, vcpu_id: usize) -> Result<MPState>;
 
     /// Set the current MP state of the specified VCPU.
-    fn set_mp_state(&mut self, vcpu_id: usize, state: &MPState) -> Result<()>;
-
-    /// Attempt to create a shallow clone of this IrqChip instance.
-    fn try_clone(&self) -> Result<Self>
-    where
-        Self: Sized;
+    fn set_mp_state(&self, vcpu_id: usize, state: &MPState) -> Result<()>;
 
     /// Finalize irqchip setup. Should be called once all devices have registered irq events and
     /// been added to the io_bus and mmio_bus.
     fn finalize_devices(
-        &mut self,
+        self: Arc<Self>,
         resources: &mut SystemAllocator,
         io_bus: &Bus,
         mmio_bus: &Bus,
     ) -> Result<()>;
 
     /// Process any irqs events that were delayed because of any locking issues.
-    fn process_delayed_irq_events(&mut self) -> Result<()>;
+    fn process_delayed_irq_events(&self) -> Result<()>;
 
     /// Return an event which is meant to trigger process of any irqs events that were delayed
     /// by calling process_delayed_irq_events(). This should be used by the main thread to wait

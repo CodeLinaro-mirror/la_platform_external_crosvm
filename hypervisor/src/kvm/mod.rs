@@ -274,9 +274,9 @@ pub struct KvmVm {
     kvm: Kvm,
     vm: SafeDescriptor,
     guest_mem: GuestMemory,
-    mem_regions: Arc<Mutex<BTreeMap<MemSlot, Box<dyn MappedRegion>>>>,
+    mem_regions: Mutex<BTreeMap<MemSlot, Box<dyn MappedRegion>>>,
     /// A min heap of MemSlot numbers that were used and then removed and can now be re-used
-    mem_slot_gaps: Arc<Mutex<BinaryHeap<Reverse<MemSlot>>>>,
+    mem_slot_gaps: Mutex<BinaryHeap<Reverse<MemSlot>>>,
     caps: KvmVmCaps,
     force_disable_readonly_mem: bool,
 }
@@ -304,8 +304,8 @@ impl KvmVm {
             kvm: kvm.try_clone()?,
             vm: vm_descriptor,
             guest_mem,
-            mem_regions: Arc::new(Mutex::new(BTreeMap::new())),
-            mem_slot_gaps: Arc::new(Mutex::new(BinaryHeap::new())),
+            mem_regions: Default::default(),
+            mem_slot_gaps: Default::default(),
             caps: Default::default(),
             force_disable_readonly_mem: cfg.force_disable_readonly_mem,
         };
@@ -358,7 +358,9 @@ impl KvmVm {
             .map_err(|_| Error::new(ENOSPC))?;
 
         Ok(KvmVcpu {
+            #[cfg(target_arch = "x86_64")]
             kvm: self.kvm.try_clone()?,
+            #[cfg(not(target_arch = "riscv64"))]
             vm: self.vm.try_clone()?,
             vcpu,
             id,
@@ -480,7 +482,7 @@ impl KvmVm {
 
     fn ioeventfd(
         &self,
-        evt: &Event,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
         deassign: bool,
@@ -586,7 +588,7 @@ impl KvmVm {
         }
     }
 
-    fn handle_inflate(&mut self, guest_address: GuestAddress, size: u64) -> Result<()> {
+    fn handle_inflate(&self, guest_address: GuestAddress, size: u64) -> Result<()> {
         match self.guest_mem.remove_range(guest_address, size) {
             Ok(_) => Ok(()),
             Err(vm_memory::Error::MemoryAccess(_, MmapError::SystemCallFailed(e))) => Err(e),
@@ -594,25 +596,13 @@ impl KvmVm {
         }
     }
 
-    fn handle_deflate(&mut self, _guest_address: GuestAddress, _size: u64) -> Result<()> {
+    fn handle_deflate(&self, _guest_address: GuestAddress, _size: u64) -> Result<()> {
         // No-op, when the guest attempts to access the pages again, Linux/KVM will provide them.
         Ok(())
     }
 }
 
 impl Vm for KvmVm {
-    fn try_clone(&self) -> Result<Self> {
-        Ok(KvmVm {
-            kvm: self.kvm.try_clone()?,
-            vm: self.vm.try_clone()?,
-            guest_mem: self.guest_mem.clone(),
-            mem_regions: self.mem_regions.clone(),
-            mem_slot_gaps: self.mem_slot_gaps.clone(),
-            caps: self.caps.clone(),
-            force_disable_readonly_mem: self.force_disable_readonly_mem,
-        })
-    }
-
     fn try_clone_descriptor(&self) -> Result<SafeDescriptor> {
         self.vm.try_clone()
     }
@@ -672,7 +662,7 @@ impl Vm for KvmVm {
     }
 
     fn add_memory_region(
-        &mut self,
+        &self,
         guest_addr: GuestAddress,
         mem: Box<dyn MappedRegion>,
         read_only: bool,
@@ -723,7 +713,7 @@ impl Vm for KvmVm {
         Ok(slot)
     }
 
-    fn enable_hypercalls(&mut self, nr: u64, count: usize) -> Result<()> {
+    fn enable_hypercalls(&self, nr: u64, count: usize) -> Result<()> {
         cfg_if! {
             if #[cfg(target_arch = "aarch64")] {
                 let base = u32::try_from(nr).unwrap();
@@ -737,7 +727,7 @@ impl Vm for KvmVm {
         }
     }
 
-    fn msync_memory_region(&mut self, slot: MemSlot, offset: usize, size: usize) -> Result<()> {
+    fn msync_memory_region(&self, slot: MemSlot, offset: usize, size: usize) -> Result<()> {
         let mut regions = self.mem_regions.lock();
         let mem = regions.get_mut(&slot).ok_or_else(|| Error::new(ENOENT))?;
 
@@ -750,7 +740,7 @@ impl Vm for KvmVm {
     }
 
     fn madvise_pageout_memory_region(
-        &mut self,
+        &self,
         slot: MemSlot,
         offset: usize,
         size: usize,
@@ -768,7 +758,7 @@ impl Vm for KvmVm {
     }
 
     fn madvise_remove_memory_region(
-        &mut self,
+        &self,
         slot: MemSlot,
         offset: usize,
         size: usize,
@@ -785,7 +775,7 @@ impl Vm for KvmVm {
             })
     }
 
-    fn remove_memory_region(&mut self, slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
+    fn remove_memory_region(&self, slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
         let mut regions = self.mem_regions.lock();
         if !regions.contains_key(&slot) {
             return Err(Error::new(ENOENT));
@@ -866,8 +856,8 @@ impl Vm for KvmVm {
     }
 
     fn register_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()> {
@@ -875,8 +865,8 @@ impl Vm for KvmVm {
     }
 
     fn unregister_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()> {
@@ -897,7 +887,7 @@ impl Vm for KvmVm {
     }
 
     fn add_fd_mapping(
-        &mut self,
+        &self,
         slot: u32,
         offset: usize,
         size: usize,
@@ -915,7 +905,7 @@ impl Vm for KvmVm {
         }
     }
 
-    fn remove_mapping(&mut self, slot: u32, offset: usize, size: usize) -> Result<()> {
+    fn remove_mapping(&self, slot: u32, offset: usize, size: usize) -> Result<()> {
         let mut regions = self.mem_regions.lock();
         let region = regions.get_mut(&slot).ok_or_else(|| Error::new(EINVAL))?;
 
@@ -926,7 +916,7 @@ impl Vm for KvmVm {
         }
     }
 
-    fn handle_balloon_event(&mut self, event: BalloonEvent) -> Result<()> {
+    fn handle_balloon_event(&self, event: BalloonEvent) -> Result<()> {
         match event {
             BalloonEvent::Inflate(m) => self.handle_inflate(m.guest_address, m.size),
             BalloonEvent::Deflate(m) => self.handle_deflate(m.guest_address, m.size),
@@ -958,7 +948,9 @@ impl VcpuSignalHandleInner for KvmVcpuSignalHandle {
 
 /// A wrapper around using a KVM Vcpu.
 pub struct KvmVcpu {
+    #[cfg(target_arch = "x86_64")]
     kvm: Kvm,
+    #[cfg(not(target_arch = "riscv64"))]
     vm: SafeDescriptor,
     vcpu: File,
     id: usize,
@@ -967,24 +959,6 @@ pub struct KvmVcpu {
 }
 
 impl Vcpu for KvmVcpu {
-    fn try_clone(&self) -> Result<Self> {
-        let vm = self.vm.try_clone()?;
-        let vcpu = self.vcpu.try_clone()?;
-
-        Ok(KvmVcpu {
-            kvm: self.kvm.try_clone()?,
-            vm,
-            vcpu,
-            cap_kvmclock_ctrl: self.cap_kvmclock_ctrl,
-            id: self.id,
-            run_mmap: self.run_mmap.clone(),
-        })
-    }
-
-    fn as_vcpu(&self) -> &dyn Vcpu {
-        self
-    }
-
     fn id(&self) -> usize {
         self.id
     }
@@ -1047,7 +1021,7 @@ impl Vcpu for KvmVcpu {
     #[allow(clippy::cast_ptr_alignment)]
     // The pointer is page aligned so casting to a different type is well defined, hence the clippy
     // allow attribute.
-    fn run(&mut self) -> Result<VcpuExit> {
+    fn run(&self) -> Result<VcpuExit> {
         // SAFETY:
         // Safe because we know that our file is a VCPU fd and we verify the return result.
         let ret = unsafe { ioctl(self, KVM_RUN) };

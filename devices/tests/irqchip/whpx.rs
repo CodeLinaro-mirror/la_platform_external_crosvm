@@ -4,6 +4,8 @@
 
 #![cfg(target_arch = "x86_64")]
 
+use std::sync::Arc;
+
 use base::EventWaitResult;
 use base::Tube;
 use devices::Bus;
@@ -25,7 +27,6 @@ use hypervisor::IrqSource;
 use hypervisor::PicSelect;
 use hypervisor::PitRWMode;
 use hypervisor::TriggerMode;
-use hypervisor::Vm;
 use hypervisor::VmX86_64;
 use resources::AddressRange;
 use resources::SystemAllocator;
@@ -47,25 +48,24 @@ fn split_supported() -> bool {
 }
 
 /// Helper function for setting up a WhpxSplitIrqChip.
-fn get_chip(num_vcpus: usize) -> WhpxSplitIrqChip {
+fn get_chip(num_vcpus: usize) -> Arc<WhpxSplitIrqChip> {
     let whpx = Whpx::new().expect("failed to instantiate Whpx");
     let mem = GuestMemory::new(&[(GuestAddress(0), 0x10000)]).unwrap();
-    let vm = WhpxVm::new(&whpx, num_vcpus, mem, CpuId::new(0), true, None)
-        .expect("failed to instantiate vm");
+    let vm = Arc::new(
+        WhpxVm::new(&whpx, num_vcpus, mem, CpuId::new(0), true).expect("failed to instantiate vm"),
+    );
 
     let (_, irq_tube) = Tube::pair().expect("failed to create irq tube");
 
-    let mut chip =
-        WhpxSplitIrqChip::new(vm.try_clone().expect("failed to clone vm"), irq_tube, None)
-            .expect("failed to instantiate WhpxSplitIrqChip");
+    let chip = WhpxSplitIrqChip::new(vm.clone(), irq_tube, None)
+        .expect("failed to instantiate WhpxSplitIrqChip");
 
     for i in 0..num_vcpus {
         let vcpu = vm.create_vcpu(i).expect("failed to instantiate vcpu");
-        chip.add_vcpu(i, vcpu.as_vcpu())
-            .expect("failed to add vcpu");
+        chip.add_vcpu(i, vcpu).expect("failed to add vcpu");
     }
 
-    chip
+    Arc::new(chip)
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn routes_conflict() {
     if !split_supported() {
         return;
     }
-    let mut chip = get_chip(1);
+    let chip = get_chip(1);
     chip.route_irq(IrqRoute {
         gsi: 32,
         source: IrqSource::Msi {
@@ -155,7 +155,7 @@ fn irq_event_tokens() {
     if !split_supported() {
         return;
     }
-    let mut chip = get_chip(1);
+    let chip = get_chip(1);
     let tokens = chip
         .irq_event_tokens()
         .expect("could not get irq_event_tokens");
@@ -194,7 +194,7 @@ fn finalize_devices() {
     if !split_supported() {
         return;
     }
-    let mut chip = get_chip(1);
+    let chip = get_chip(1);
 
     let mmio_bus = Bus::new(BusType::Mmio);
     let io_bus = Bus::new(BusType::Io);
@@ -235,7 +235,8 @@ fn finalize_devices() {
         .expect("register_level_irq_event should not return None");
 
     // Once we finalize devices, the pic/pit/ioapic should be attached to io and mmio busses
-    chip.finalize_devices(&mut resources, &io_bus, &mmio_bus)
+    chip.clone()
+        .finalize_devices(&mut resources, &io_bus, &mmio_bus)
         .expect("failed to finalize devices");
 
     // Should not be able to allocate an irq < 24 now
@@ -317,7 +318,7 @@ fn broadcast_eoi() {
     if !split_supported() {
         return;
     }
-    let mut chip = get_chip(1);
+    let chip = get_chip(1);
 
     let mmio_bus = Bus::new(BusType::Mmio);
     let io_bus = Bus::new(BusType::Io);
@@ -356,7 +357,8 @@ fn broadcast_eoi() {
         .expect("failed to register_level_irq_event");
 
     // Once we finalize devices, the pic/pit/ioapic should be attached to io and mmio busses
-    chip.finalize_devices(&mut resources, &io_bus, &mmio_bus)
+    chip.clone()
+        .finalize_devices(&mut resources, &io_bus, &mmio_bus)
         .expect("failed to finalize devices");
 
     // setup a ioapic redirection table entry 1 with a vector of 123

@@ -60,14 +60,14 @@ pub struct HaxmVm {
     vm_id: u32,
     descriptor: SafeDescriptor,
     guest_mem: GuestMemory,
-    mem_regions: Arc<Mutex<BTreeMap<MemSlot, (GuestAddress, Box<dyn MappedRegion>)>>>,
+    mem_regions: Mutex<BTreeMap<MemSlot, (GuestAddress, Box<dyn MappedRegion>)>>,
     /// A min heap of MemSlot numbers that were used and then removed and can now be re-used
-    mem_slot_gaps: Arc<Mutex<BinaryHeap<Reverse<MemSlot>>>>,
+    mem_slot_gaps: Mutex<BinaryHeap<Reverse<MemSlot>>>,
     // HAXM's implementation of ioevents makes several assumptions about how crosvm uses ioevents:
     //   1. All ioevents use Datamatch::AnyLength. We don't bother checking the datamatch, which
     //      will make this faster.
     //   2. We only ever register one eventfd to each address. This simplifies our data structure.
-    ioevents: Arc<RwLock<FnvHashMap<IoEventAddress, Event>>>,
+    ioevents: RwLock<FnvHashMap<IoEventAddress, Event>>,
 }
 
 impl HaxmVm {
@@ -104,8 +104,8 @@ impl HaxmVm {
             haxm: haxm.try_clone()?,
             descriptor: vm_descriptor,
             guest_mem,
-            mem_regions: Arc::new(Mutex::new(BTreeMap::new())),
-            mem_slot_gaps: Arc::new(Mutex::new(BinaryHeap::new())),
+            mem_regions: Default::default(),
+            mem_slot_gaps: Default::default(),
             ioevents: Default::default(),
         })
     }
@@ -208,18 +208,6 @@ unsafe fn set_user_memory_region(
 }
 
 impl Vm for HaxmVm {
-    fn try_clone(&self) -> Result<Self> {
-        Ok(HaxmVm {
-            vm_id: self.vm_id,
-            haxm: self.haxm.try_clone()?,
-            descriptor: self.descriptor.try_clone()?,
-            guest_mem: self.guest_mem.clone(),
-            mem_regions: self.mem_regions.clone(),
-            mem_slot_gaps: self.mem_slot_gaps.clone(),
-            ioevents: self.ioevents.clone(),
-        })
-    }
-
     fn try_clone_descriptor(&self) -> Result<SafeDescriptor> {
         Err(Error::new(ENOTSUP))
     }
@@ -245,7 +233,7 @@ impl Vm for HaxmVm {
     }
 
     fn add_memory_region(
-        &mut self,
+        &self,
         guest_addr: GuestAddress,
         mem: Box<dyn MappedRegion>,
         read_only: bool,
@@ -287,7 +275,7 @@ impl Vm for HaxmVm {
         Ok(slot)
     }
 
-    fn msync_memory_region(&mut self, slot: MemSlot, offset: usize, size: usize) -> Result<()> {
+    fn msync_memory_region(&self, slot: MemSlot, offset: usize, size: usize) -> Result<()> {
         let mut regions = self.mem_regions.lock();
         let (_, mem) = regions.get_mut(&slot).ok_or(Error::new(ENOENT))?;
 
@@ -299,7 +287,7 @@ impl Vm for HaxmVm {
         })
     }
 
-    fn remove_memory_region(&mut self, slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
+    fn remove_memory_region(&self, slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
         let mut regions = self.mem_regions.lock();
 
         if let Some((guest_addr, mem)) = regions.get(&slot) {
@@ -332,8 +320,8 @@ impl Vm for HaxmVm {
     }
 
     fn register_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()> {
@@ -341,8 +329,6 @@ impl Vm for HaxmVm {
             error!("HAXM currently only supports Datamatch::AnyLength");
             return Err(Error::new(ENOTSUP));
         }
-
-        let evt = evt.try_clone()?;
 
         let mut ioevents = self.ioevents.write().unwrap();
 
@@ -357,8 +343,8 @@ impl Vm for HaxmVm {
     }
 
     fn unregister_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()> {
@@ -371,7 +357,7 @@ impl Vm for HaxmVm {
         match ioevents.get(&addr) {
             Some(existing_evt) => {
                 // evt should match the existing evt associated with addr
-                if evt != existing_evt {
+                if evt != *existing_evt {
                     return Err(Error::new(ENOENT));
                 }
                 ioevents.remove(&addr);
@@ -393,7 +379,7 @@ impl Vm for HaxmVm {
         Ok(())
     }
 
-    fn enable_hypercalls(&mut self, _nr: u64, _count: usize) -> Result<()> {
+    fn enable_hypercalls(&self, _nr: u64, _count: usize) -> Result<()> {
         Err(Error::new(ENOTSUP))
     }
 
@@ -408,7 +394,7 @@ impl Vm for HaxmVm {
     }
 
     fn add_fd_mapping(
-        &mut self,
+        &self,
         slot: u32,
         offset: usize,
         size: usize,
@@ -426,7 +412,7 @@ impl Vm for HaxmVm {
         }
     }
 
-    fn remove_mapping(&mut self, slot: u32, offset: usize, size: usize) -> Result<()> {
+    fn remove_mapping(&self, slot: u32, offset: usize, size: usize) -> Result<()> {
         let mut regions = self.mem_regions.lock();
         let (_, region) = regions.get_mut(&slot).ok_or(Error::new(EINVAL))?;
 
@@ -437,7 +423,7 @@ impl Vm for HaxmVm {
         }
     }
 
-    fn handle_balloon_event(&mut self, _event: crate::BalloonEvent) -> Result<()> {
+    fn handle_balloon_event(&self, _event: crate::BalloonEvent) -> Result<()> {
         // TODO(b/233773610): implement ballooning support in haxm
         warn!("Memory ballooning attempted but not supported on haxm hypervisor");
         // no-op
@@ -455,7 +441,7 @@ impl VmX86_64 for HaxmVm {
         &self.haxm
     }
 
-    fn create_vcpu(&self, id: usize) -> Result<Box<dyn VcpuX86_64>> {
+    fn create_vcpu(&self, id: usize) -> Result<Arc<dyn VcpuX86_64>> {
         // SAFETY:
         // Safe because we know that our file is a VM fd and we verify the return result.
         let fd = unsafe { ioctl_with_ref(self, HAX_VM_IOCTL_VCPU_CREATE, &(id as u32)) };
@@ -478,7 +464,7 @@ impl VmX86_64 for HaxmVm {
             return errno_result();
         }
 
-        Ok(Box::new(HaxmVcpu {
+        Ok(Arc::new(HaxmVcpu {
             descriptor,
             id,
             tunnel: tunnel_info.va as *mut hax_tunnel,
@@ -498,11 +484,7 @@ impl VmX86_64 for HaxmVm {
         Ok(())
     }
 
-    fn load_protected_vm_firmware(
-        &mut self,
-        _fw_addr: GuestAddress,
-        _fw_max_size: u64,
-    ) -> Result<()> {
+    fn load_protected_vm_firmware(&self, _fw_addr: GuestAddress, _fw_max_size: u64) -> Result<()> {
         // Haxm does not support protected VMs
         Err(Error::new(libc::ENXIO))
     }
@@ -544,20 +526,28 @@ mod tests {
         let mut vm = HaxmVm::new(&haxm, gm).expect("failed to create vm");
         let evt = Event::new().expect("failed to create event");
         let otherevt = Event::new().expect("failed to create event");
-        vm.register_ioevent(&evt, IoEventAddress::Pio(0xf4), Datamatch::AnyLength)
-            .unwrap();
-        vm.register_ioevent(&evt, IoEventAddress::Mmio(0x1000), Datamatch::AnyLength)
-            .unwrap();
+        vm.register_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Pio(0xf4),
+            Datamatch::AnyLength,
+        )
+        .unwrap();
+        vm.register_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Mmio(0x1000),
+            Datamatch::AnyLength,
+        )
+        .unwrap();
 
         vm.register_ioevent(
-            &otherevt,
+            otherevt.try_clone().unwrap(),
             IoEventAddress::Mmio(0x1000),
             Datamatch::AnyLength,
         )
         .expect_err("HAXM should not allow you to register two events for the same address");
 
         vm.register_ioevent(
-            &otherevt,
+            otherevt.try_clone().unwrap(),
             IoEventAddress::Mmio(0x1000),
             Datamatch::U8(None),
         )
@@ -566,7 +556,7 @@ mod tests {
         );
 
         vm.register_ioevent(
-            &otherevt,
+            otherevt.try_clone().unwrap(),
             IoEventAddress::Mmio(0x1000),
             Datamatch::U32(Some(0xf6)),
         )
@@ -574,17 +564,33 @@ mod tests {
             "HAXM should not allow you to register ioevents with Datamatches other than AnyLength",
         );
 
-        vm.unregister_ioevent(&otherevt, IoEventAddress::Pio(0xf4), Datamatch::AnyLength)
+        vm.unregister_ioevent(otherevt, IoEventAddress::Pio(0xf4), Datamatch::AnyLength)
             .expect_err("unregistering an unknown event should fail");
-        vm.unregister_ioevent(&evt, IoEventAddress::Pio(0xf5), Datamatch::AnyLength)
-            .expect_err("unregistering an unknown PIO address should fail");
-        vm.unregister_ioevent(&evt, IoEventAddress::Pio(0x1000), Datamatch::AnyLength)
-            .expect_err("unregistering an unknown PIO address should fail");
-        vm.unregister_ioevent(&evt, IoEventAddress::Mmio(0xf4), Datamatch::AnyLength)
-            .expect_err("unregistering an unknown MMIO address should fail");
-        vm.unregister_ioevent(&evt, IoEventAddress::Pio(0xf4), Datamatch::AnyLength)
-            .unwrap();
-        vm.unregister_ioevent(&evt, IoEventAddress::Mmio(0x1000), Datamatch::AnyLength)
+        vm.unregister_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Pio(0xf5),
+            Datamatch::AnyLength,
+        )
+        .expect_err("unregistering an unknown PIO address should fail");
+        vm.unregister_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Pio(0x1000),
+            Datamatch::AnyLength,
+        )
+        .expect_err("unregistering an unknown PIO address should fail");
+        vm.unregister_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Mmio(0xf4),
+            Datamatch::AnyLength,
+        )
+        .expect_err("unregistering an unknown MMIO address should fail");
+        vm.unregister_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Pio(0xf4),
+            Datamatch::AnyLength,
+        )
+        .unwrap();
+        vm.unregister_ioevent(evt, IoEventAddress::Mmio(0x1000), Datamatch::AnyLength)
             .unwrap();
     }
 
@@ -595,10 +601,18 @@ mod tests {
         let mut vm = HaxmVm::new(&haxm, gm).expect("failed to create vm");
         let evt = Event::new().expect("failed to create event");
         let evt2 = Event::new().expect("failed to create event");
-        vm.register_ioevent(&evt, IoEventAddress::Pio(0x1000), Datamatch::AnyLength)
-            .unwrap();
-        vm.register_ioevent(&evt2, IoEventAddress::Mmio(0x1000), Datamatch::AnyLength)
-            .unwrap();
+        vm.register_ioevent(
+            evt.try_clone().unwrap(),
+            IoEventAddress::Pio(0x1000),
+            Datamatch::AnyLength,
+        )
+        .unwrap();
+        vm.register_ioevent(
+            evt2.try_clone().unwrap(),
+            IoEventAddress::Mmio(0x1000),
+            Datamatch::AnyLength,
+        )
+        .unwrap();
 
         // Check a pio address
         vm.handle_io_events(IoEventAddress::Pio(0x1000), &[])
