@@ -2,17 +2,21 @@
 
 set -ex
 
-function usage() { echo "$0 [-s][-b] <bug number>" && exit 1; }
+function usage() { echo "$0 [-s][-b][-n <bug number>]" && exit 1; }
 
 sync=""
 branch=""
-while getopts 'sb' FLAG; do
+bug_number=""
+while getopts 'sbn:' FLAG; do
   case ${FLAG} in
     s)
       sync="sync"
       ;;
     b)
       branch="branch"
+      ;;
+    n)
+      bug_number="${OPTARG}"
       ;;
     ?)
       echo "unknown flag."
@@ -22,11 +26,14 @@ while getopts 'sb' FLAG; do
 done
 
 shift $((OPTIND-1))
-if [ $# != 1 ]; then
-    echo "Requires exactly 1 positional argument (bug number)."
+if [ $# != 0 ]; then
+    echo "Too many positional arguments."
     usage
 fi
-bug_number="$1"
+
+if [ -z "$bug_number" ]; then
+    bug_number="UPDATE BUG NUMBER"
+fi
 
 if [ "$sync" = "sync" ]
 then
@@ -83,4 +90,8 @@ git commit --amend -a --no-edit
 # TODO: add more automated local tests/run host tests?
 m crosvm
 
-repo upload . $(cat OWNERS.android | grep @google | sed 's/^/--re=/') --cbr
+if [ -n "$bug_number" ] && [ "$bug_number" != "UPDATE BUG NUMBER" ]; then
+  repo upload . $(cat OWNERS.android | grep @google | sed 's/^/--re=/') --cbr
+else
+  echo "No bug number provided. Skipping upload."
+fi
