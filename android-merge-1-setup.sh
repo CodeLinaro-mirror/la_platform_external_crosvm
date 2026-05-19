@@ -52,11 +52,6 @@ if [[ ! -z $(git branch --list merge) && ! "$branch" = "branch" ]];
     echo "branch merge already exists. Forgot to clean up?" && exit 1;
 fi
 
-# needed in 'install-deps', but timeout is too tight still sometimes
-sudo echo Sudo prepared.
-
-rustup update
-
 # TODO: sometimes we want to sync the entire tree, and sometimes we only
 # want to fetch upstream. Should we have independent options?
 if [ "$sync" = "sync" ]
@@ -79,7 +74,6 @@ git commit --amend -m "$OLD_MSG
 Bug: $bug_number
 Test: TH"
 
-$ANDROID_BUILD_TOP/external/crosvm/tools/deps/install-x86_64-other
 $ANDROID_BUILD_TOP/external/crosvm/android-fork-stats.sh
 
 # continue if the merge was clean
