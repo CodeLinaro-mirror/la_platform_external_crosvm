@@ -6,7 +6,6 @@
 
 //! Emulates virtual and hardware devices.
 
-pub mod ac_adapter;
 pub mod acpi;
 pub mod bat;
 mod bus;
@@ -166,7 +165,6 @@ cfg_if::cfg_if! {
             VfioPciDevice,
         };
         pub use self::platform::VfioPlatformDevice;
-        pub use self::ac_adapter::AcAdapter;
         pub use self::proxy::ChildProcIntf;
         pub use self::proxy::Error as ProxyError;
         pub use self::proxy::ProxyDevice;
@@ -209,6 +207,29 @@ pub enum IommuDevType {
     CoIommu,
     #[serde(rename = "pkvm-iommu")]
     PkvmPviommu,
+}
+
+pub struct PlatformBusResources {
+    pub dt_symbol: String,        // DT symbol (label) assigned to the device
+    pub regions: Vec<(u64, u64)>, // (start address, size)
+    pub irqs: Vec<(u32, u32)>,    // (IRQ number, flags)
+    pub iommus: Vec<(IommuDevType, Option<u32>, Vec<u32>)>, // (IOMMU type, IOMMU identifier, IDs)
+    pub requires_power_domain: bool,
+}
+
+impl PlatformBusResources {
+    pub const IRQ_TRIGGER_EDGE: u32 = 1;
+    pub const IRQ_TRIGGER_LEVEL: u32 = 4;
+
+    pub fn new(symbol: String) -> Self {
+        Self {
+            dt_symbol: symbol,
+            regions: vec![],
+            irqs: vec![],
+            iommus: vec![],
+            requires_power_domain: false,
+        }
+    }
 }
 
 // Thread that handles commands sent to devices - such as snapshot, sleep, suspend

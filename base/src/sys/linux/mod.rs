@@ -18,7 +18,6 @@ use log::warn;
 pub mod ioctl;
 #[macro_use]
 pub mod syslog;
-mod acpi_event;
 mod capabilities;
 mod descriptor;
 mod event;
@@ -26,7 +25,6 @@ mod file;
 mod file_traits;
 mod mmap;
 mod net;
-mod netlink;
 mod notifiers;
 pub mod platform_timer_resolution;
 mod poll;
@@ -59,7 +57,6 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub use acpi_event::*;
 pub use capabilities::drop_capabilities;
 pub use event::EventExt;
 pub(crate) use event::PlatformEvent;
@@ -87,7 +84,6 @@ pub(in crate::sys) use net::sendmsg_nosignal as sendmsg;
 pub(in crate::sys) use net::sockaddr_un;
 pub(in crate::sys) use net::sockaddrv4_to_lib_c;
 pub(in crate::sys) use net::sockaddrv6_to_lib_c;
-pub use netlink::*;
 pub use poll::EventContext;
 pub use priority::*;
 pub use sched::*;
@@ -246,6 +242,34 @@ pub fn fallocate<F: AsRawDescriptor>(
     // and check the return value.
     syscall!(unsafe { libc::fallocate64(file.as_raw_descriptor(), mode.into(), offset, len) })
         .map(|_| ())
+}
+
+/// Arguments for how `openat2(2)` should open the target path.
+#[repr(C)]
+#[derive(Default, Debug, Copy, Clone)]
+pub struct open_how {
+    /// Flags for the open operation (e.g. `O_RDONLY`).
+    pub flags: u64,
+    /// Mode for the created file (if `O_CREAT` is set).
+    pub mode: u64,
+    /// Resolution flags (e.g. `RESOLVE_IN_ROOT`).
+    pub resolve: u64,
+}
+
+/// Safe wrapper for `openat2(2)`.
+pub fn openat2<D: AsRawDescriptor>(dir: &D, name: &std::ffi::CStr, how: &open_how) -> Result<File> {
+    // SAFETY:
+    // Safe because the syscall is provided with valid arguments and its return value is checked.
+    syscall!(unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir.as_raw_descriptor(),
+            name.as_ptr(),
+            how as *const open_how,
+            std::mem::size_of::<open_how>() as libc::size_t,
+        )
+    })
+    .map(|fd| unsafe { File::from_raw_descriptor(fd as RawFd) })
 }
 
 /// Safe wrapper for `fstat()`.
