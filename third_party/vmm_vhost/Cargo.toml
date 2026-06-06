@@ -16,6 +16,7 @@ default = []
 [dependencies]
 anyhow = { workspace = true }
 base = { workspace = true }
+bit_field = { workspace = true }
 bitflags = "2.3"
 cfg-if = { workspace = true }
 enumn = { workspace = true }
@@ -26,7 +27,6 @@ zerocopy = { version = "0.8.13", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
 serde = { workspace = true, features = [ "derive" ] }
-serde_json = { workspace = true }
 tube_transporter = { workspace = true }
 
 [dev-dependencies]

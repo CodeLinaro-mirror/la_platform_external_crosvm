@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::ffi::c_char;
 use std::ffi::CStr;
 use std::ffi::CString;
+use std::os::fd::AsFd;
+use std::os::fd::AsRawFd;
 use std::panic::catch_unwind;
 use std::process::abort;
 use std::ptr::NonNull;
@@ -14,15 +16,13 @@ use std::slice;
 use std::sync::Arc;
 use std::sync::RwLock;
 
-use anyhow::anyhow;
 use anyhow::bail;
 use base::error;
 use base::AsRawDescriptor;
 use base::Event;
 use base::RawDescriptor;
 use base::VolatileSlice;
-#[cfg(target_os = "android")]
-use nativewindow::HardwareBuffer;
+use rutabaga_gfx::AhbInfo;
 use sync::Waitable;
 use vm_control::gpu::DisplayParameters;
 
@@ -125,7 +125,7 @@ extern "C" {
     fn android_display_flip_to(
         ctx: *mut AndroidDisplayContext,
         _surface: *mut AndroidDisplaySurface,
-        ahb_addr: usize,
+        ahb_info: *const AHardwareBufferInfo,
     );
 }
 
@@ -176,16 +176,22 @@ impl From<ANativeWindow_Buffer> for GpuDisplayFramebuffer<'_> {
         Self::new(VolatileSlice::new(buffer), stride_bytes, BYTES_PER_PIXEL)
     }
 }
-type SurfaceId = u32;
-type ImportId = u32;
-#[cfg(target_os = "android")]
-type AHardwareBufferImportMap = HashMap<ImportId, HardwareBuffer>;
+
+#[repr(C)]
+pub struct AHardwareBufferInfo {
+    pub num_fds: usize,
+    pub fds_ptr: *const i32,
+    pub metadata_len: usize,
+    pub metadata_ptr: *const u8,
+}
+
+// The key is an import id.
+type AHardwareBufferImportMap = HashMap<u32, AhbInfo>;
 
 struct AndroidSurface {
     context: Rc<AndroidDisplayContextWrapper>,
     surface: NonNull<AndroidDisplaySurface>,
-    #[cfg(target_os = "android")]
-    ahbs: Arc<RwLock<AHardwareBufferImportMap>>,
+    ahb_import_map: Arc<RwLock<AHardwareBufferImportMap>>,
 }
 
 impl GpuDisplaySurface for AndroidSurface {
@@ -217,7 +223,6 @@ impl GpuDisplaySurface for AndroidSurface {
         unsafe { set_android_surface_position(self.context.0.as_ptr(), x, y) };
     }
 
-    #[cfg(target_os = "android")]
     fn flip_to(
         &mut self,
         import_id: u32,
@@ -226,21 +231,26 @@ impl GpuDisplaySurface for AndroidSurface {
         _extra_info: Option<FlipToExtraInfo>,
     ) -> anyhow::Result<Waitable> {
         {
-            let ahbs = self
-                .ahbs
-                .read()
-                .map_err(|e| anyhow!("cannot get AHardwareBuffer imports map: {}", e))?;
-            let ahb = ahbs
+            let ahb_import_map = self.ahb_import_map.read().expect("failed to get a lock");
+            let ahb = ahb_import_map
                 .get(&import_id)
                 .ok_or(GpuDisplayError::InvalidImportId)?;
+            let fds: Vec<i32> = ahb.fds.iter().map(|fd| fd.as_fd().as_raw_fd()).collect();
 
+            let info = AHardwareBufferInfo {
+                num_fds: fds.len(),
+                fds_ptr: fds.as_ptr(),
+                metadata_len: ahb.metadata.len(),
+                metadata_ptr: ahb.metadata.as_ptr(),
+            };
             // SAFETY:
-            // Safe because only a valid surface is used.
+            // Safe because the `AHardwareBufferInfo` outlives the call, and
+            // `android_display_flip_to` does not retain the pointer.
             unsafe {
                 android_display_flip_to(
                     self.context.0.as_ptr(),
                     self.surface.as_ptr(),
-                    ahb.as_raw().as_ptr() as usize,
+                    &info as *const AHardwareBufferInfo,
                 )
             };
         }
@@ -252,8 +262,8 @@ pub struct DisplayAndroid {
     context: Rc<AndroidDisplayContextWrapper>,
     /// This event is never triggered and is used solely to fulfill AsRawDescriptor.
     event: Event,
-    #[cfg(target_os = "android")]
-    ahbs: HashMap<SurfaceId, Arc<RwLock<AHardwareBufferImportMap>>>,
+    // The key is a surface id.
+    surface_ahbs_map: HashMap<u32, Arc<RwLock<AHardwareBufferImportMap>>>,
 }
 
 impl DisplayAndroid {
@@ -269,8 +279,7 @@ impl DisplayAndroid {
         Ok(DisplayAndroid {
             context: context.into(),
             event,
-            #[cfg(target_os = "android")]
-            ahbs: HashMap::new(),
+            surface_ahbs_map: HashMap::new(),
         })
     }
 }
@@ -295,58 +304,50 @@ impl DisplayT for DisplayAndroid {
             )
         })
         .ok_or(GpuDisplayError::CreateSurface)?;
-        #[cfg(target_os = "android")]
-        let ahbs = self.ahbs.entry(surface_id).or_default();
+        let ahb_import_map = self.surface_ahbs_map.entry(surface_id).or_default();
 
         Ok(Box::new(AndroidSurface {
             context: self.context.clone(),
             surface,
-            #[cfg(target_os = "android")]
-            ahbs: Arc::clone(&ahbs),
+            ahb_import_map: Arc::clone(ahb_import_map),
         }))
     }
 
-    #[cfg(target_os = "android")]
     fn release_surface(&mut self, surface_id: u32) {
-        self.ahbs.remove(&surface_id);
+        self.surface_ahbs_map.remove(&surface_id);
     }
 
-    #[cfg(target_os = "android")]
     fn import_resource(
         &mut self,
         import_id: u32,
         surface_id: u32,
         external_display_resource: DisplayExternalResourceImport,
     ) -> anyhow::Result<()> {
-        if let DisplayExternalResourceImport::AHardwareBuffer { handle } = external_display_resource
-        {
-            {
-                let mut ahbs = self
-                    .ahbs
-                    .entry(surface_id)
-                    .or_default()
-                    .write()
-                    .map_err(|e| anyhow!("cannot get AHardwareBuffer imports map: {}", e))?;
-                ahbs.insert(import_id, handle);
-            }
-            Ok(())
-        } else {
-            bail!("gpu_display_android only supports AHardwareBuffer imports");
-        }
-    }
+        let DisplayExternalResourceImport::AHardwareBuffer { info } = external_display_resource
+        else {
+            bail!("gpu_display_android only supports AHardwareBufferInfo imports");
+        };
 
-    #[cfg(target_os = "android")]
-    fn release_import(&mut self, surface_id: u32, import_id: u32) -> anyhow::Result<()> {
         {
             let mut ahbs = self
-                .ahbs
+                .surface_ahbs_map
                 .entry(surface_id)
                 .or_default()
                 .write()
-                .map_err(|e| anyhow!("cannot get AHardwareBuffer imports map: {}", e))?;
-            ahbs.remove(&import_id);
+                .expect("failed to get a lock");
+            ahbs.insert(import_id, info);
         }
         Ok(())
+    }
+
+    fn release_import(&mut self, surface_id: u32, import_id: u32) {
+        let mut ahbs = self
+            .surface_ahbs_map
+            .entry(surface_id)
+            .or_default()
+            .write()
+            .expect("failed to get a lock");
+        ahbs.remove(&import_id);
     }
 }
 

@@ -63,6 +63,7 @@ use arch::CpuSet;
 use arch::DtbOverlay;
 use arch::FdtPosition;
 use arch::GetSerialCmdlineError;
+use arch::IrqChipArch;
 use arch::MemoryRegionConfig;
 use arch::PciConfig;
 use arch::RunnableLinuxVm;
@@ -130,8 +131,6 @@ use mptable::MPTABLE_RANGE;
 use multiboot_spec::MultibootInfo;
 use multiboot_spec::MultibootMmapEntry;
 use multiboot_spec::MULTIBOOT_BOOTLOADER_MAGIC;
-use rand::rngs::OsRng;
-use rand::RngCore;
 use remain::sorted;
 use resources::AddressRange;
 use resources::SystemAllocator;
@@ -577,7 +576,7 @@ fn configure_boot_params(
     guest_mem: &GuestMemory,
     cmdline_addr: GuestAddress,
     setup_data: Option<GuestAddress>,
-    initrd: Option<(GuestAddress, usize)>,
+    initrd: Option<(GuestAddress, u32)>,
     mut params: boot_params,
     e820_entries: &[E820Entry],
 ) -> Result<()> {
@@ -598,8 +597,8 @@ fn configure_boot_params(
     if let Some((initrd_addr, initrd_size)) = initrd {
         params.hdr.ramdisk_image = initrd_addr.offset() as u32;
         params.ext_ramdisk_image = (initrd_addr.offset() >> 32) as u32;
-        params.hdr.ramdisk_size = initrd_size as u32;
-        params.ext_ramdisk_size = (initrd_size as u64 >> 32) as u32;
+        params.hdr.ramdisk_size = initrd_size;
+        params.ext_ramdisk_size = 0;
     }
 
     if e820_entries.len() >= params.e820_table.len() {
@@ -820,10 +819,9 @@ fn find_setup_data(
 
 /// Generate a SETUP_RNG_SEED SetupData with random seed data.
 fn setup_data_rng_seed() -> SetupData {
-    let mut data = vec![0u8; 256];
-    OsRng.fill_bytes(&mut data);
+    let data: [u8; 256] = rand::random();
     SetupData {
-        data,
+        data: data.to_vec(),
         type_: SetupDataType::RngSeed,
     }
 }
@@ -1027,8 +1025,8 @@ impl arch::LinuxArch for X8664arch {
         ))
     }
 
-    fn get_system_allocator_config<V: Vm>(
-        vm: &V,
+    fn get_system_allocator_config(
+        vm: &dyn Vm,
         arch_memory_layout: &Self::ArchMemoryLayout,
     ) -> SystemAllocatorConfig {
         SystemAllocatorConfig {
@@ -1043,7 +1041,7 @@ impl arch::LinuxArch for X8664arch {
         }
     }
 
-    fn build_vm<V, Vcpu>(
+    fn build_vm(
         mut components: VmComponents,
         arch_memory_layout: &Self::ArchMemoryLayout,
         vm_evt_wrtube: &SendTube,
@@ -1051,10 +1049,10 @@ impl arch::LinuxArch for X8664arch {
         serial_parameters: &BTreeMap<(SerialHardware, u8), SerialParameters>,
         serial_jail: Option<Minijail>,
         battery: (Option<BatteryType>, Option<Minijail>),
-        mut vm: V,
+        vm: Arc<dyn VmX86_64>,
         ramoops_region: Option<arch::pstore::RamoopsRegion>,
         devs: Vec<(Box<dyn BusDeviceObj>, Option<Minijail>)>,
-        irq_chip: &mut dyn IrqChipX86_64,
+        irq_chip: Arc<dyn IrqChipX86_64>,
         vcpu_ids: &mut Vec<usize>,
         dump_device_tree_blob: Option<PathBuf>,
         debugcon_jail: Option<Minijail>,
@@ -1065,14 +1063,10 @@ impl arch::LinuxArch for X8664arch {
         device_tree_overlays: Vec<DtbOverlay>,
         _fdt_position: Option<FdtPosition>,
         _no_pmu: bool,
-    ) -> std::result::Result<RunnableLinuxVm<V, Vcpu>, Self::Error>
-    where
-        V: VmX86_64,
-        Vcpu: VcpuX86_64,
-    {
+    ) -> std::result::Result<RunnableLinuxVm, Self::Error> {
         let mem = vm.get_memory().clone();
 
-        let vcpu_count = components.vcpu_count;
+        let vcpu_count = components.vcpu_properties.len();
 
         vm.set_identity_map_addr(identity_map_addr_start())
             .map_err(Error::SetIdentityMapAddr)?;
@@ -1105,6 +1099,7 @@ impl arch::LinuxArch for X8664arch {
         let pcie_vcfg_range = Self::get_pcie_vcfg_mmio_range(&mem, &pcie_cfg_mmio_range);
         let mmio_bus = Arc::new(Bus::new(BusType::Mmio));
         let io_bus = Arc::new(Bus::new(BusType::Io));
+        let hypercall_bus = Arc::new(Bus::new(BusType::Hypercall));
 
         let (pci_devices, _devs): (Vec<_>, Vec<_>) = devs
             .into_iter()
@@ -1117,13 +1112,13 @@ impl arch::LinuxArch for X8664arch {
 
         let (pci, pci_irqs, pid_debug_label_map, amls, gpe_scope_amls) = arch::generate_pci_root(
             pci_devices,
-            irq_chip.as_irq_chip_mut(),
+            &*irq_chip,
             mmio_bus.clone(),
             GuestAddress(pcie_cfg_mmio_range.start),
             12,
             io_bus.clone(),
             system_allocator,
-            &mut vm,
+            &*vm,
             4, // Share the four pin interrupts (INTx#)
             Some(pcie_vcfg_range.start),
             #[cfg(feature = "swap")]
@@ -1186,7 +1181,7 @@ impl arch::LinuxArch for X8664arch {
             Self::setup_legacy_cmos_device(
                 arch_memory_layout,
                 &io_bus,
-                irq_chip,
+                irq_chip.clone(),
                 device_tube,
                 components.memory_size,
             )
@@ -1197,7 +1192,7 @@ impl arch::LinuxArch for X8664arch {
         };
         let serial_devices = Self::setup_serial_devices(
             components.hv_cfg.protection_type,
-            irq_chip.as_irq_chip_mut(),
+            &*irq_chip,
             &io_bus,
             serial_parameters,
             serial_jail,
@@ -1247,7 +1242,7 @@ impl arch::LinuxArch for X8664arch {
             suspend_tube_send.clone(),
             vm_evt_wrtube.try_clone().map_err(Error::CloneTube)?,
             components.acpi_sdts,
-            irq_chip.as_irq_chip_mut(),
+            &*irq_chip,
             sci_irq,
             battery,
             &mmio_bus,
@@ -1255,8 +1250,6 @@ impl arch::LinuxArch for X8664arch {
             &mut resume_notify_devices,
             #[cfg(feature = "swap")]
             swap_controller,
-            #[cfg(any(target_os = "android", target_os = "linux"))]
-            components.ac_adapter,
             guest_suspended_cvar,
             &pci_irqs,
         )?;
@@ -1268,6 +1261,7 @@ impl arch::LinuxArch for X8664arch {
         }
 
         irq_chip
+            .clone()
             .finalize_devices(system_allocator, &io_bus, &mmio_bus)
             .map_err(Error::RegisterIrqfd)?;
 
@@ -1462,7 +1456,7 @@ impl arch::LinuxArch for X8664arch {
                     }
                 }
 
-                regs::set_mtrr_msrs(&mut msrs, &vm, pci_start);
+                regs::set_mtrr_msrs(&mut msrs, &*vm, pci_start);
             }
         }
 
@@ -1483,7 +1477,8 @@ impl arch::LinuxArch for X8664arch {
             vcpu_affinity: components.vcpu_affinity,
             vcpu_init,
             no_smt: components.no_smt,
-            irq_chip: irq_chip.try_box_clone().map_err(Error::CloneIrqChip)?,
+            irq_chip,
+            hypercall_bus,
             io_bus,
             mmio_bus,
             pid_debug_label_map,
@@ -1502,14 +1497,14 @@ impl arch::LinuxArch for X8664arch {
         })
     }
 
-    fn configure_vcpu<V: Vm>(
-        vm: &V,
+    fn configure_vcpu(
+        vm: &dyn Vm,
         hypervisor: &dyn HypervisorX86_64,
-        irq_chip: &mut dyn IrqChipX86_64,
-        vcpu: &mut dyn VcpuX86_64,
+        irq_chip: &dyn IrqChipX86_64,
+        vcpu: &dyn VcpuX86_64,
         vcpu_init: VcpuInitX86_64,
         vcpu_id: usize,
-        num_cpus: usize,
+        num_vcpus: usize,
         cpu_config: Option<CpuConfigX86_64>,
     ) -> Result<()> {
         let cpu_config = match cpu_config {
@@ -1517,7 +1512,7 @@ impl arch::LinuxArch for X8664arch {
             None => return Err(Error::InvalidCpuConfig),
         };
         if !vm.check_capability(VmCap::EarlyInitCpuid) {
-            cpuid::setup_cpuid(hypervisor, irq_chip, vcpu, vcpu_id, num_cpus, cpu_config)
+            cpuid::setup_cpuid(hypervisor, irq_chip, vcpu, vcpu_id, num_vcpus, cpu_config)
                 .map_err(Error::SetupCpuid)?;
         }
 
@@ -1555,8 +1550,8 @@ impl arch::LinuxArch for X8664arch {
         Ok(())
     }
 
-    fn register_pci_device<V: VmX86_64, Vcpu: VcpuX86_64>(
-        linux: &mut RunnableLinuxVm<V, Vcpu>,
+    fn register_pci_device(
+        linux: &mut RunnableLinuxVm,
         device: Box<dyn PciDevice>,
         #[cfg(any(target_os = "android", target_os = "linux"))] minijail: Option<Minijail>,
         resources: &mut SystemAllocator,
@@ -1713,8 +1708,7 @@ impl X8664arch {
             return Err(Error::LoadBios(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "bios was {} bytes, expected less than {}",
-                    bios_image_length, FIRST_ADDR_PAST_32BITS,
+                    "bios was {bios_image_length} bytes, expected less than {FIRST_ADDR_PAST_32BITS}",
                 ),
             )));
         }
@@ -2003,7 +1997,7 @@ impl X8664arch {
     }
 
     /// Returns the high mmio range
-    fn get_high_mmio_range<V: Vm>(vm: &V, arch_memory_layout: &ArchMemoryLayout) -> AddressRange {
+    fn get_high_mmio_range(vm: &dyn Vm, arch_memory_layout: &ArchMemoryLayout) -> AddressRange {
         let mem = vm.get_memory();
         let start = Self::get_pcie_vcfg_mmio_range(mem, &arch_memory_layout.pcie_cfg_mmio).end + 1;
 
@@ -2126,7 +2120,7 @@ impl X8664arch {
     pub fn setup_legacy_cmos_device(
         arch_memory_layout: &ArchMemoryLayout,
         io_bus: &Bus,
-        irq_chip: &mut dyn IrqChipX86_64,
+        irq_chip: Arc<dyn IrqChipArch>,
         vm_control: Tube,
         mem_size: u64,
     ) -> anyhow::Result<()> {
@@ -2191,14 +2185,13 @@ impl X8664arch {
         suspend_tube: Arc<Mutex<SendTube>>,
         vm_evt_wrtube: SendTube,
         sdts: Vec<SDT>,
-        irq_chip: &mut dyn IrqChip,
+        irq_chip: &dyn IrqChip,
         sci_irq: u32,
         battery: (Option<BatteryType>, Option<Minijail>),
         #[cfg_attr(windows, allow(unused_variables))] mmio_bus: &Bus,
         max_bus: u8,
         resume_notify_devices: &mut Vec<Arc<Mutex<dyn BusResumeDevice>>>,
         #[cfg(feature = "swap")] swap_controller: &mut Option<swap::SwapController>,
-        #[cfg(any(target_os = "android", target_os = "linux"))] ac_adapter: bool,
         guest_suspended_cvar: Option<Arc<(Mutex<bool>, Condvar)>>,
         pci_irqs: &[(PciAddress, u32, PciInterruptPin)],
     ) -> Result<(acpi::AcpiDevResource, Option<BatControl>)> {
@@ -2256,38 +2249,6 @@ impl X8664arch {
 
         let pm_sci_evt = devices::IrqLevelEvent::new().map_err(Error::CreateEvent)?;
 
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        let acdc = if ac_adapter {
-            // Allocate GPE for AC adapter notfication
-            let gpe = resources.allocate_gpe().ok_or(Error::AllocateGpe)?;
-
-            let alloc = resources.get_anon_alloc();
-            let mmio_base = resources
-                .allocate_mmio(
-                    devices::ac_adapter::ACDC_VIRT_MMIO_SIZE,
-                    alloc,
-                    "AcAdapter".to_string(),
-                    resources::AllocOptions::new().align(devices::ac_adapter::ACDC_VIRT_MMIO_SIZE),
-                )
-                .unwrap();
-            let ac_adapter_dev = devices::ac_adapter::AcAdapter::new(mmio_base, gpe);
-            let ac_dev = Arc::new(Mutex::new(ac_adapter_dev));
-            mmio_bus
-                .insert(
-                    ac_dev.clone(),
-                    mmio_base,
-                    devices::ac_adapter::ACDC_VIRT_MMIO_SIZE,
-                )
-                .unwrap();
-
-            ac_dev.lock().to_aml_bytes(&mut amls);
-            Some(ac_dev)
-        } else {
-            None
-        };
-        #[cfg(windows)]
-        let acdc = None;
-
         //Virtual PMC
         if let Some(guest_suspended_cvar) = guest_suspended_cvar {
             let alloc = resources.get_anon_alloc();
@@ -2316,7 +2277,6 @@ impl X8664arch {
             pm_sci_evt.try_clone().map_err(Error::CloneEvent)?,
             suspend_tube,
             vm_evt_wrtube,
-            acdc,
         );
         pmresource.to_aml_bytes(&mut amls);
         irq_chip
@@ -2457,7 +2417,7 @@ impl X8664arch {
     /// * - `serial_parameters` - definitions for how the serial devices should be configured
     pub fn setup_serial_devices(
         protection_type: ProtectionType,
-        irq_chip: &mut dyn IrqChip,
+        irq_chip: &dyn IrqChip,
         io_bus: &Bus,
         serial_parameters: &BTreeMap<(SerialHardware, u8), SerialParameters>,
         serial_jail: Option<Minijail>,

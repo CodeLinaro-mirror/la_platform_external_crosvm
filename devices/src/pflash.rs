@@ -30,11 +30,11 @@ use disk::DiskFile;
 use serde::Deserialize;
 use serde::Serialize;
 use snapshot::AnySnapshot;
+use vm_control::DeviceId;
+use vm_control::PlatformDeviceId;
 
-use crate::pci::CrosvmDeviceId;
 use crate::BusAccessInfo;
 use crate::BusDevice;
-use crate::DeviceId;
 use crate::Suspendable;
 
 const COMMAND_WRITE_BYTE: u8 = 0x10;
@@ -101,7 +101,7 @@ impl Pflash {
 
 impl BusDevice for Pflash {
     fn device_id(&self) -> DeviceId {
-        CrosvmDeviceId::Pflash.into()
+        PlatformDeviceId::Pflash.into()
     }
 
     fn debug_label(&self) -> String {

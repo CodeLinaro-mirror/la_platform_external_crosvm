@@ -18,9 +18,7 @@ use devices::Bus;
 use devices::BusAccessInfo;
 use devices::BusDeviceSync;
 use devices::BusType;
-use devices::CrosvmDeviceId;
 use devices::DestinationShorthand;
-use devices::DeviceId;
 use devices::Interrupt;
 use devices::InterruptData;
 use devices::InterruptDestination;
@@ -59,6 +57,8 @@ use resources::SystemAllocator;
 use resources::SystemAllocatorConfig;
 use snapshot::AnySnapshot;
 use sync::Mutex;
+use vm_control::DeviceId;
+use vm_control::PlatformDeviceId;
 use vm_memory::GuestAddress;
 
 use crate::x86_64::test_get_ioapic;
@@ -74,13 +74,13 @@ const EOI: u64 = 0xB0;
 const TEST_SLEEP_DURATION: Duration = Duration::from_millis(50);
 
 /// Helper function for setting up a UserspaceIrqChip.
-fn get_chip(num_vcpus: usize) -> UserspaceIrqChip<FakeVcpu> {
+fn get_chip(num_vcpus: usize) -> Arc<UserspaceIrqChip> {
     get_chip_with_clock(num_vcpus, Arc::new(Mutex::new(Clock::new())))
 }
 
-fn get_chip_with_clock(num_vcpus: usize, clock: Arc<Mutex<Clock>>) -> UserspaceIrqChip<FakeVcpu> {
+fn get_chip_with_clock(num_vcpus: usize, clock: Arc<Mutex<Clock>>) -> Arc<UserspaceIrqChip> {
     let (_, irq_tube) = Tube::pair().unwrap();
-    let mut chip = UserspaceIrqChip::<FakeVcpu>::new_with_clock(num_vcpus, irq_tube, None, clock)
+    let chip = UserspaceIrqChip::new_with_clock(num_vcpus, irq_tube, None, clock)
         .expect("failed to instantiate UserspaceIrqChip");
 
     for i in 0..num_vcpus {
@@ -90,19 +90,24 @@ fn get_chip_with_clock(num_vcpus: usize, clock: Arc<Mutex<Clock>>) -> UserspaceI
             ready: Arc::new(Mutex::new(true)),
             injected: Arc::new(Mutex::new(None)),
         };
-        chip.add_vcpu(i, &vcpu).expect("failed to add vcpu");
+        chip.add_vcpu(i, Arc::new(vcpu))
+            .expect("failed to add vcpu");
         chip.apics[i].lock().set_enabled(true);
     }
 
-    chip
+    Arc::new(chip)
 }
 
 /// Helper function for cloning vcpus from a UserspaceIrqChip.
-fn get_vcpus(chip: &UserspaceIrqChip<FakeVcpu>) -> Vec<FakeVcpu> {
+fn get_vcpus(chip: &Arc<UserspaceIrqChip>) -> Vec<Arc<FakeVcpu>> {
     chip.vcpus
         .lock()
         .iter()
-        .map(|v| v.as_ref().unwrap().try_clone().unwrap())
+        .map(|v| {
+            Arc::downcast(v.as_ref().unwrap().clone())
+                .map_err(|_| ())
+                .unwrap()
+        })
         .collect()
 }
 
@@ -144,7 +149,7 @@ fn pit_uses_speaker_port() {
 
 #[test]
 fn routes_conflict() {
-    let mut chip = get_chip(1);
+    let chip = get_chip(1);
     chip.route_irq(IrqRoute {
         gsi: 32,
         source: IrqSource::Msi {
@@ -166,7 +171,7 @@ fn routes_conflict() {
 
 #[test]
 fn irq_event_tokens() {
-    let mut chip = get_chip(1);
+    let chip = get_chip(1);
     let tokens = chip
         .irq_event_tokens()
         .expect("could not get irq_event_tokens");
@@ -178,7 +183,7 @@ fn irq_event_tokens() {
     // register another irq event
     let evt = IrqEdgeEvent::new().expect("failed to create eventfd");
     let source = IrqEventSource {
-        device_id: CrosvmDeviceId::Cmos.into(),
+        device_id: PlatformDeviceId::Cmos.into(),
         queue_id: 0,
         device_name: "test".to_owned(),
     };
@@ -194,7 +199,7 @@ fn irq_event_tokens() {
     assert_eq!(tokens[0].1.device_name, "userspace PIT");
     assert_eq!(
         tokens[1].1.device_id,
-        DeviceId::PlatformDeviceId(CrosvmDeviceId::Cmos)
+        DeviceId::PlatformDeviceId(PlatformDeviceId::Cmos)
     );
     assert_eq!(tokens[1].2, evt.get_trigger().try_clone().unwrap());
 }
@@ -202,7 +207,7 @@ fn irq_event_tokens() {
 // TODO(srichman): Factor out of UserspaceIrqChip and KvmSplitIrqChip.
 #[test]
 fn finalize_devices() {
-    let mut chip = get_chip(1);
+    let chip = get_chip(1);
 
     let mmio_bus = Bus::new(BusType::Mmio);
     let io_bus = Bus::new(BusType::Io);
@@ -232,7 +237,7 @@ fn finalize_devices() {
     let evt = IrqLevelEvent::new().expect("failed to create event");
 
     let source = IrqEventSource {
-        device_id: CrosvmDeviceId::Cmos.into(),
+        device_id: PlatformDeviceId::Cmos.into(),
         device_name: "test".to_owned(),
         queue_id: 0,
     };
@@ -243,7 +248,8 @@ fn finalize_devices() {
         .expect("register_level_irq_event should not return None");
 
     // Once we finalize devices, the pic/pit/ioapic should be attached to io and mmio busses.
-    chip.finalize_devices(&mut resources, &io_bus, &mmio_bus)
+    chip.clone()
+        .finalize_devices(&mut resources, &io_bus, &mmio_bus)
         .expect("failed to finalize devices");
 
     // Should not be able to allocate an irq < 24 now.
@@ -282,7 +288,7 @@ fn finalize_devices() {
         .expect("failed to service irq");
 
     let vcpu = get_vcpus(&chip).remove(0);
-    chip.inject_interrupts(&vcpu).unwrap();
+    chip.inject_interrupts(&*vcpu).unwrap();
     assert_eq!(
         vcpu.clear_injected(),
         // Vector is 9 because the interrupt vector base address is 0x08 and this is irq line 1
@@ -321,7 +327,7 @@ fn finalize_devices() {
 
 #[test]
 fn inject_pic_interrupt() {
-    let mut chip = get_chip(2);
+    let chip = get_chip(2);
     let vcpus = get_vcpus(&chip);
 
     assert_eq!(vcpus[0].clear_injected(), None);
@@ -330,26 +336,26 @@ fn inject_pic_interrupt() {
     chip.service_irq(0, true).expect("failed to service irq");
 
     // Should not inject PIC interrupt for vcpu_id != 0.
-    chip.inject_interrupts(&vcpus[1]).unwrap();
+    chip.inject_interrupts(&*vcpus[1]).unwrap();
     assert_eq!(vcpus[1].clear_injected(), None);
 
     // Should inject Some interrupt.
-    chip.inject_interrupts(&vcpus[0]).unwrap();
+    chip.inject_interrupts(&*vcpus[0]).unwrap();
     assert_eq!(vcpus[0].clear_injected(), Some(0));
 
     // Interrupt is not injected twice.
-    chip.inject_interrupts(&vcpus[0]).unwrap();
+    chip.inject_interrupts(&*vcpus[0]).unwrap();
     assert_eq!(vcpus[0].clear_injected(), None);
 }
 
 #[test]
 fn inject_msi() {
-    let mut chip = get_chip(2);
+    let chip = get_chip(2);
     let vcpus = get_vcpus(&chip);
 
     let evt = IrqEdgeEvent::new().unwrap();
     let source = IrqEventSource {
-        device_id: CrosvmDeviceId::Cmos.into(),
+        device_id: PlatformDeviceId::Cmos.into(),
         device_name: "test".to_owned(),
         queue_id: 0,
     };
@@ -373,14 +379,14 @@ fn inject_msi() {
     assert!(!vcpus[0].window_requested());
     assert!(vcpus[1].window_requested());
 
-    chip.inject_interrupts(&vcpus[0]).unwrap();
+    chip.inject_interrupts(&*vcpus[0]).unwrap();
     assert_eq!(vcpus[0].clear_injected(), None);
 
     vcpus[1].set_ready(false);
-    chip.inject_interrupts(&vcpus[1]).unwrap();
+    chip.inject_interrupts(&*vcpus[1]).unwrap();
     assert_eq!(vcpus[1].clear_injected(), None);
     vcpus[1].set_ready(true);
-    chip.inject_interrupts(&vcpus[1]).unwrap();
+    chip.inject_interrupts(&*vcpus[1]).unwrap();
     assert_eq!(vcpus[1].clear_injected(), Some(0xF1));
     assert!(!vcpus[1].window_requested());
 }
@@ -413,8 +419,8 @@ fn lowest_priority_destination() {
             level: Level::Deassert,
         },
     });
-    chip.inject_interrupts(&vcpus[0]).unwrap();
-    chip.inject_interrupts(&vcpus[1]).unwrap();
+    chip.inject_interrupts(&*vcpus[0]).unwrap();
+    chip.inject_interrupts(&*vcpus[1]).unwrap();
     assert_eq!(vcpus[0].clear_injected(), None);
     assert_eq!(vcpus[1].clear_injected(), Some(111));
     chip.write(
@@ -449,8 +455,8 @@ fn lowest_priority_destination() {
             level: Level::Deassert,
         },
     });
-    chip.inject_interrupts(&vcpus[0]).unwrap();
-    chip.inject_interrupts(&vcpus[1]).unwrap();
+    chip.inject_interrupts(&*vcpus[0]).unwrap();
+    chip.inject_interrupts(&*vcpus[1]).unwrap();
     assert_eq!(vcpus[0].clear_injected(), Some(222));
     assert_eq!(vcpus[1].clear_injected(), None);
 }
@@ -458,7 +464,7 @@ fn lowest_priority_destination() {
 // TODO(srichman): Factor out of UserspaceIrqChip and KvmSplitIrqChip.
 #[test]
 fn broadcast_eoi() {
-    let mut chip = get_chip(1);
+    let chip = get_chip(1);
 
     let mmio_bus = Bus::new(BusType::Mmio);
     let io_bus = Bus::new(BusType::Io);
@@ -488,7 +494,7 @@ fn broadcast_eoi() {
     let evt = IrqLevelEvent::new().expect("failed to create event");
 
     let source = IrqEventSource {
-        device_id: CrosvmDeviceId::Cmos.into(),
+        device_id: PlatformDeviceId::Cmos.into(),
         device_name: "test".to_owned(),
         queue_id: 0,
     };
@@ -497,7 +503,8 @@ fn broadcast_eoi() {
         .expect("failed to register_level_irq_event");
 
     // Once we finalize devices, the pic/pit/ioapic should be attached to io and mmio busses
-    chip.finalize_devices(&mut resources, &io_bus, &mmio_bus)
+    chip.clone()
+        .finalize_devices(&mut resources, &io_bus, &mmio_bus)
         .expect("failed to finalize devices");
 
     // setup a ioapic redirection table entry 1 with a vector of 123
@@ -577,9 +584,9 @@ fn apic_mmio() {
 fn runnable_vcpu_unhalts() {
     let chip = get_chip(1);
     let vcpu = get_vcpus(&chip).remove(0);
-    let chip_copy = chip.try_clone().unwrap();
+    let chip_copy = chip.clone();
     // BSP starts runnable.
-    assert_eq!(chip.wait_until_runnable(&vcpu), Ok(VcpuRunState::Runnable));
+    assert_eq!(chip.wait_until_runnable(&*vcpu), Ok(VcpuRunState::Runnable));
     let start = Instant::now();
     let handle = thread::spawn(move || {
         thread::sleep(TEST_SLEEP_DURATION);
@@ -594,7 +601,7 @@ fn runnable_vcpu_unhalts() {
         );
     });
     chip.halted(0);
-    assert_eq!(chip.wait_until_runnable(&vcpu), Ok(VcpuRunState::Runnable));
+    assert_eq!(chip.wait_until_runnable(&*vcpu), Ok(VcpuRunState::Runnable));
     assert!(Instant::now() - start > Duration::from_millis(5));
     handle.join().unwrap();
 }
@@ -604,9 +611,9 @@ fn runnable_vcpu_unhalts() {
 fn kicked_vcpu_unhalts() {
     let chip = get_chip(1);
     let vcpu = get_vcpus(&chip).remove(0);
-    let chip_copy = chip.try_clone().unwrap();
+    let chip_copy = chip.clone();
     // BSP starts runnable.
-    assert_eq!(chip.wait_until_runnable(&vcpu), Ok(VcpuRunState::Runnable));
+    assert_eq!(chip.wait_until_runnable(&*vcpu), Ok(VcpuRunState::Runnable));
     let start = Instant::now();
     let handle = thread::spawn(move || {
         thread::sleep(TEST_SLEEP_DURATION);
@@ -614,7 +621,7 @@ fn kicked_vcpu_unhalts() {
     });
     chip.halted(0);
     assert_eq!(
-        chip.wait_until_runnable(&vcpu),
+        chip.wait_until_runnable(&*vcpu),
         Ok(VcpuRunState::Interrupted)
     );
     assert!(Instant::now() - start > Duration::from_millis(5));
@@ -647,24 +654,11 @@ impl FakeVcpu {
 }
 
 impl Vcpu for FakeVcpu {
-    fn try_clone(&self) -> Result<Self> {
-        Ok(FakeVcpu {
-            id: self.id,
-            requested: self.requested.clone(),
-            ready: self.ready.clone(),
-            injected: self.injected.clone(),
-        })
-    }
-
     fn id(&self) -> usize {
         self.id
     }
 
-    fn as_vcpu(&self) -> &dyn Vcpu {
-        self
-    }
-
-    fn run(&mut self) -> Result<VcpuExit> {
+    fn run(&self) -> Result<VcpuExit> {
         unimplemented!()
     }
 
@@ -761,7 +755,7 @@ impl VcpuX86_64 for FakeVcpu {
     fn set_cpuid(&self, _cpuid: &CpuId) -> Result<()> {
         unimplemented!()
     }
-    fn handle_cpuid(&mut self, _entry: &CpuIdEntry) -> Result<()> {
+    fn handle_cpuid(&self, _entry: &CpuIdEntry) -> Result<()> {
         unimplemented!()
     }
     fn set_guest_debug(&self, _addrs: &[GuestAddress], _enable_singlestep: bool) -> Result<()> {
@@ -771,7 +765,7 @@ impl VcpuX86_64 for FakeVcpu {
         unimplemented!()
     }
     fn restore(
-        &mut self,
+        &self,
         _snapshot: &VcpuSnapshot,
         _host_tsc_reference_moment: u64,
     ) -> anyhow::Result<()> {

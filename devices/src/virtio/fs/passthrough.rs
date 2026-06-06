@@ -42,11 +42,14 @@ use base::ioctl_iow_nr;
 use base::ioctl_iowr_nr;
 use base::ioctl_with_mut_ptr;
 use base::ioctl_with_ptr;
+use base::open_how;
+use base::openat2;
 use base::syscall;
 use base::unix::FileFlags;
 use base::warn;
 use base::AsRawDescriptor;
 use base::FromRawDescriptor;
+use base::IntoRawDescriptor;
 use base::IoctlNr;
 use base::Protection;
 use base::RawDescriptor;
@@ -99,6 +102,12 @@ use crate::virtio::fs::config::PermissionData;
 use crate::virtio::fs::expiring_map::ExpiringMap;
 use crate::virtio::fs::multikey::MultikeyBTreeMap;
 use crate::virtio::fs::read_dir::ReadDir;
+
+// RESOLVE_* constants are missing in libc crate for some targets (e.g. Android).
+// Define them here as they are stable Linux kernel API constants.
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_IN_ROOT: u64 = 0x10;
 
 const EMPTY_CSTR: &CStr = c"";
 const PROC_CSTR: &CStr = c"/proc";
@@ -257,30 +266,112 @@ impl From<libc::mode_t> for FileType {
 }
 
 #[derive(Debug)]
+struct OpenedFile {
+    file: Option<File>,
+    open_flags: libc::c_int,
+}
+
+impl AsRawDescriptor for OpenedFile {
+    fn as_raw_descriptor(&self) -> RawDescriptor {
+        self.file().as_raw_descriptor()
+    }
+}
+
+impl OpenedFile {
+    fn new(file: File, open_flags: libc::c_int) -> Self {
+        OpenedFile {
+            file: Some(file),
+            open_flags,
+        }
+    }
+
+    fn file(&self) -> &File {
+        self.file.as_ref().expect("must have a file")
+    }
+
+    fn file_mut(&mut self) -> &mut File {
+        self.file.as_mut().expect("must have a file")
+    }
+
+    /// Leaks the file descriptor and makes the struct unusable.
+    ///
+    /// This is an optimization to speed up dropping `OpenedFile` instances, which is useful
+    /// during an abrupt shutdown. Instead of properly closing the file descriptor, which
+    /// involves a syscall, this function effectively forgets the file descriptor, relying on the
+    /// OS to clean it up when the process terminates.
+    fn leak_fd(&mut self) {
+        let f = self.file.take().expect("must have a file");
+        let _ = f.into_raw_descriptor();
+    }
+}
+
+#[derive(Debug)]
 struct InodeData {
     inode: Inode,
     // (File, open_flags)
-    file: Mutex<(File, libc::c_int)>,
+    file: Mutex<OpenedFile>,
     refcount: AtomicU64,
     filetype: FileType,
     path: String,
+    // This needs to be atomic because we need to set it through a shared reference.
+    unsafe_leak_fd: AtomicBool,
 }
 
 impl AsRawDescriptor for InodeData {
     fn as_raw_descriptor(&self) -> RawDescriptor {
-        self.file.lock().0.as_raw_descriptor()
+        self.file.lock().as_raw_descriptor()
+    }
+}
+
+impl Drop for InodeData {
+    /// If `unsafe_leak_fd` is set, this `drop` implementation will "leak" the file descriptor.
+    /// This is an optimization to speed up the cleanup process, based on the
+    /// assumption that the OS will handle the cleanup of file descriptors after the process
+    /// terminates. This is only okay if the process is guaranteed to terminate immediately
+    /// after the `PassthroughFs` instance is dropped.
+    fn drop(&mut self) {
+        if self.unsafe_leak_fd.load(Ordering::Relaxed) {
+            self.file.get_mut().leak_fd();
+        }
+    }
+}
+
+impl InodeData {
+    fn set_unsafe_leak_fd(&self) {
+        self.unsafe_leak_fd.store(true, Ordering::Relaxed);
     }
 }
 
 #[derive(Debug)]
 struct HandleData {
     inode: Inode,
-    file: Mutex<File>,
+    file: Mutex<OpenedFile>,
+
+    unsafe_leak_fd: AtomicBool,
 }
 
 impl AsRawDescriptor for HandleData {
     fn as_raw_descriptor(&self) -> RawDescriptor {
         self.file.lock().as_raw_descriptor()
+    }
+}
+
+impl Drop for HandleData {
+    /// If `unsafe_leak_fd` is set, this `drop` implementation will "leak" the file descriptor by
+    /// forgetting it. This is an optimization to speed up the cleanup process, based on the
+    /// assumption that the OS will handle the cleanup of file descriptors after the process
+    // terminates. This is only safe if the process is guaranteed to terminate immediately
+    /// after the `PassthroughFs` instance is dropped.
+    fn drop(&mut self) {
+        if self.unsafe_leak_fd.load(Ordering::Relaxed) {
+            self.file.get_mut().leak_fd();
+        }
+    }
+}
+
+impl HandleData {
+    fn set_unsafe_leak_fd(&self) {
+        self.unsafe_leak_fd.store(true, Ordering::Relaxed);
     }
 }
 
@@ -338,25 +429,11 @@ macro_rules! scoped_cred {
         }
     };
 }
-#[cfg(not(target_arch = "arm"))]
 scoped_cred!(ScopedUid, libc::uid_t, libc::SYS_setresuid);
-#[cfg(target_arch = "arm")]
-scoped_cred!(ScopedUid, libc::uid_t, libc::SYS_setresuid32);
-
-#[cfg(not(target_arch = "arm"))]
 scoped_cred!(ScopedGid, libc::gid_t, libc::SYS_setresgid);
-#[cfg(target_arch = "arm")]
-scoped_cred!(ScopedGid, libc::gid_t, libc::SYS_setresgid32);
 
-#[cfg(not(target_arch = "arm"))]
 const SYS_GETEUID: libc::c_long = libc::SYS_geteuid;
-#[cfg(target_arch = "arm")]
-const SYS_GETEUID: libc::c_long = libc::SYS_geteuid32;
-
-#[cfg(not(target_arch = "arm"))]
 const SYS_GETEGID: libc::c_long = libc::SYS_getegid;
-#[cfg(target_arch = "arm")]
-const SYS_GETEGID: libc::c_long = libc::SYS_getegid32;
 
 thread_local! {
     // SAFETY: both calls take no parameters and only return an integer value. The kernel also
@@ -532,21 +609,55 @@ fn stat<F: AsRawDescriptor + ?Sized>(f: &F) -> io::Result<libc::stat64> {
     Ok(unsafe { st.assume_init() })
 }
 
-fn statat<D: AsRawDescriptor>(dir: &D, name: &CStr) -> io::Result<libc::stat64> {
-    let mut st = MaybeUninit::<libc::stat64>::zeroed();
+fn validate_path_component(name: &CStr) -> io::Result<()> {
+    let bytes = name.to_bytes();
+    if bytes == b".." || (bytes.contains(&b'/') && bytes != b"/") {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    Ok(())
+}
 
-    // SAFETY: the kernel will only write data in `st` and we check the return value.
-    syscall!(unsafe {
-        libc::fstatat64(
-            dir.as_raw_descriptor(),
-            name.as_ptr(),
-            st.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    })?;
+/// A safe wrapper around `openat2` with a fallback to `openat64` for backward compatibility.
+///
+/// It attempts to use `openat2` to leverage secure path resolution flags (like `RESOLVE_IN_ROOT`).
+/// If `openat2` is not supported by the kernel (returns `ENOSYS`, e.g. on kernels older than 5.6),
+/// it falls back to standard path resolution using `openat64` to allow operation on older
+/// platforms.
+fn safe_openat2<D: AsRawDescriptor>(
+    dir: &D,
+    name: &CStr,
+    flags: libc::c_int,
+    mode: Option<libc::mode_t>,
+    resolve: u64,
+) -> io::Result<File> {
+    let mut how = open_how {
+        flags: flags as u64,
+        resolve,
+        ..Default::default()
+    };
+    if let Some(m) = mode {
+        how.mode = (m & 0o7777) as u64;
+    }
 
-    // SAFETY: the kernel guarantees that the struct is now fully initialized.
-    Ok(unsafe { st.assume_init() })
+    let res = openat2(dir, name, &how);
+    match res {
+        Ok(file) => Ok(file),
+        Err(e) if e.errno() == libc::ENOSYS => {
+            // Fallback to openat64 if openat2 is not supported.
+            let fd = if let Some(m) = mode {
+                // SAFETY: openat64 doesn't modify any memory and we check the return value.
+                syscall!(unsafe {
+                    libc::openat64(dir.as_raw_descriptor(), name.as_ptr(), flags, m)
+                })
+            } else {
+                // SAFETY: openat64 doesn't modify any memory and we check the return value.
+                syscall!(unsafe { libc::openat64(dir.as_raw_descriptor(), name.as_ptr(), flags) })
+            }?;
+            // SAFETY: safe because we own the fd.
+            Ok(unsafe { File::from_raw_descriptor(fd) })
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(feature = "arc_quota")]
@@ -678,6 +789,15 @@ impl PermissionData {
 /// that wish to serve only a specific directory should set up the environment so that that
 /// directory ends up as the root of the file system process. One way to accomplish this is via a
 /// combination of mount namespaces and the pivot_root system call.
+///
+/// # Safety
+///
+/// The `Drop` implementation for this struct intentionally leaks all open file
+/// descriptors. It is **critical** that an instance of `PassthroughFs` is
+/// only dropped immediately prior to process termination. Failure to uphold
+/// this invariant **will** result in resource leaks. This is a deliberate
+/// performance optimization for abrupt shutdowns, where we let the OS
+/// handle resource cleanup.
 pub struct PassthroughFs {
     // Mutex that must be acquired before executing a process-wide operation such as fchdir.
     process_lock: Mutex<()>,
@@ -777,7 +897,7 @@ impl PassthroughFs {
             (None, None)
         } else {
             let mut channel = dbus::channel::Channel::get_private(dbus::channel::BusType::System)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                .map_err(io::Error::other)?;
             channel.set_watch_enabled(true);
             let dbus_fd = channel.watch().fd;
             channel.set_watch_enabled(false);
@@ -847,14 +967,13 @@ impl PassthroughFs {
         }
     }
 
-    #[cfg(feature = "fs_runtime_ugid_map")]
     pub fn set_root_dir(&mut self, shared_dir: String) -> io::Result<()> {
         let canonicalized_root = match std::fs::canonicalize(shared_dir) {
             Ok(path) => path,
             Err(e) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("Failed to canonicalize root_dir: {}", e),
+                    format!("Failed to canonicalize root_dir: {e}"),
                 ));
             }
         };
@@ -909,7 +1028,7 @@ impl PassthroughFs {
     }
 
     fn open_fd(&self, fd: RawDescriptor, flags: i32) -> io::Result<File> {
-        let pathname = CString::new(format!("self/fd/{}", fd))
+        let pathname = CString::new(format!("self/fd/{fd}"))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         // SAFETY: this doesn't modify any memory and we check the return value. We don't really
@@ -998,10 +1117,11 @@ impl PassthroughFs {
                 altkey,
                 Arc::new(InodeData {
                     inode,
-                    file: Mutex::new((f, open_flags)),
+                    file: Mutex::new(OpenedFile::new(f, open_flags)),
                     refcount: AtomicU64::new(1),
                     filetype: st.st_mode.into(),
                     path,
+                    unsafe_leak_fd: AtomicBool::new(false),
                 }),
             );
 
@@ -1057,8 +1177,16 @@ impl PassthroughFs {
     }
 
     fn do_lookup(&self, parent: &InodeData, name: &CStr) -> io::Result<Entry> {
-        #[cfg_attr(not(feature = "fs_permission_translation"), allow(unused_mut))]
-        let mut st = statat(parent, name)?;
+        let path_file = safe_openat2(
+            parent,
+            name,
+            libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            None,
+            RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
+        )?;
+
+        #[allow(unused_mut)]
+        let mut st = stat(&path_file)?;
 
         let altkey = InodeAltKey {
             ino: st.st_ino,
@@ -1088,53 +1216,40 @@ impl PassthroughFs {
             });
         }
 
-        // Open a regular file with O_RDONLY to store in `InodeData` so explicit open requests can
-        // be skipped later if the ZERO_MESSAGE_{OPEN,OPENDIR} features are enabled.
-        // If the crosvm process doesn't have a read permission, fall back to O_PATH below.
-        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // Now we need to get a file descriptor that can be used for operations
+        // that don't support O_PATH. We try to open it with O_RDONLY or O_DIRECTORY
+        // first.
+        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC;
         match FileType::from(st.st_mode) {
             FileType::Regular => {}
             FileType::Directory => flags |= libc::O_DIRECTORY,
             FileType::Other => flags |= libc::O_PATH,
         };
 
+        // We use /proc/self/fd/{path_fd} to open the file again with full permissions.
+        // This is safe because we resolved the path securely above.
+        let pathname = CString::new(format!("self/fd/{}", path_file.as_raw_descriptor()))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
         // SAFETY: this doesn't modify any memory and we check the return value.
-        let fd = match unsafe {
-            syscall!(libc::openat64(
-                parent.as_raw_descriptor(),
-                name.as_ptr(),
-                flags
-            ))
-        } {
+        let fd = match syscall!(unsafe {
+            libc::openat64(self.proc.as_raw_descriptor(), pathname.as_ptr(), flags)
+        }) {
             Ok(fd) => fd,
             Err(e) if e.errno() == libc::EACCES => {
-                // If O_RDONLY is unavailable, fall back to O_PATH to get an FD to store in
-                // `InodeData`.
-                // Note that some operations which should be allowed without read permissions
-                // require syscalls that don't support O_PATH fds. For those syscalls, we will
-                // need to fall back to their path-based equivalents with /self/fd/${FD}.
-                // e.g. `fgetxattr()` for an O_PATH FD fails while `getxaattr()` for /self/fd/${FD}
-                // works.
+                // Fall back to O_PATH if we can't read it.
                 flags |= libc::O_PATH;
                 // SAFETY: this doesn't modify any memory and we check the return value.
-                unsafe {
-                    syscall!(libc::openat64(
-                        parent.as_raw_descriptor(),
-                        name.as_ptr(),
-                        flags
-                    ))
-                }?
+                syscall!(unsafe {
+                    libc::openat64(self.proc.as_raw_descriptor(), pathname.as_ptr(), flags)
+                })?
             }
-            Err(e) => {
-                return Err(e.into());
-            }
+            Err(e) => return Err(e.into()),
         };
 
         // SAFETY: safe because we own the fd.
         let f = unsafe { File::from_raw_descriptor(fd) };
-        // We made sure the lock acquired for `self.inodes` is released automatically when
-        // the if block above is exited, so a call to `self.add_entry()` should not cause a deadlock
-        // here. This would not be the case if this were executed in an else block instead.
+        flags |= libc::O_NOFOLLOW;
         Ok(self.add_entry(f, st, flags, path))
     }
 
@@ -1176,10 +1291,14 @@ impl PassthroughFs {
     fn do_open(&self, inode: Inode, flags: u32) -> io::Result<(Option<Handle>, OpenOptions)> {
         let inode_data = self.find_inode(inode)?;
 
-        let file = Mutex::new(self.open_inode(&inode_data, flags as i32)?);
+        let file = self.open_inode(&inode_data, flags as i32)?;
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        let data = HandleData { inode, file };
+        let data = HandleData {
+            inode,
+            file: Mutex::new(OpenedFile::new(file, flags as i32)),
+            unsafe_leak_fd: AtomicBool::new(false),
+        };
 
         self.handles.lock().insert(handle, Arc::new(data));
 
@@ -1213,7 +1332,8 @@ impl PassthroughFs {
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
             inode,
-            file: Mutex::new(file_open),
+            file: Mutex::new(OpenedFile::new(file_open, open_flags)),
+            unsafe_leak_fd: AtomicBool::new(false),
         };
 
         self.handles.lock().insert(handle, Arc::new(data));
@@ -1249,6 +1369,9 @@ impl PassthroughFs {
     }
 
     fn do_unlink(&self, parent: &InodeData, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+        if name.to_bytes().contains(&b'/') {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
         // SAFETY: this doesn't modify any memory and we check the return value.
         syscall!(unsafe { libc::unlinkat(parent.as_raw_descriptor(), name.as_ptr(), flags) })?;
         Ok(())
@@ -1309,12 +1432,12 @@ impl PassthroughFs {
 
     fn do_getxattr(&self, inode: &InodeData, name: &CStr, value: &mut [u8]) -> io::Result<usize> {
         let file = inode.file.lock();
-        let o_path_file = (file.1 & libc::O_PATH) != 0;
+        let o_path_file = (file.open_flags & libc::O_PATH) != 0;
         let res = if o_path_file {
             // For FDs opened with `O_PATH`, we cannot call `fgetxattr` normally. Instead we
             // emulate an _at syscall by changing the CWD to /proc, running the path based syscall,
             //  and then setting the CWD back to the root directory.
-            let path = CString::new(format!("self/fd/{}", file.0.as_raw_descriptor()))
+            let path = CString::new(format!("self/fd/{}", file.as_raw_descriptor()))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
             // SAFETY: this will only modify `value` and we check the return value.
@@ -1331,7 +1454,7 @@ impl PassthroughFs {
             // SAFETY: this will only write to `value` and we check the return value.
             unsafe {
                 libc::fgetxattr(
-                    file.0.as_raw_descriptor(),
+                    file.as_raw_descriptor(),
                     name.as_ptr(),
                     value.as_mut_ptr() as *mut libc::c_void,
                     value.len() as libc::size_t,
@@ -1457,7 +1580,7 @@ impl PassthroughFs {
                         }
                     }
                     Err(e) => {
-                        return Err(io::Error::new(io::ErrorKind::Other, e));
+                        return Err(io::Error::other(e));
                     }
                 };
             }
@@ -1551,7 +1674,7 @@ impl PassthroughFs {
                         }
                     }
                     Err(e) => {
-                        return Err(io::Error::new(io::ErrorKind::Other, e));
+                        return Err(io::Error::other(e));
                     }
                 };
             }
@@ -1584,18 +1707,18 @@ impl PassthroughFs {
         {
             // We cannot enable verity while holding a writable fd so get a new one, if necessary.
             let mut file = inode_data.file.lock();
-            let mut flags = file.1;
+            let mut flags = file.open_flags;
             match flags & libc::O_ACCMODE {
                 libc::O_WRONLY | libc::O_RDWR => {
                     flags &= !libc::O_ACCMODE;
                     flags |= libc::O_RDONLY;
 
                     // We need to get a read-only handle for this file.
-                    let newfile = self.open_fd(file.0.as_raw_descriptor(), libc::O_RDONLY)?;
-                    *file = (newfile, flags);
+                    let newfile = self.open_fd(file.as_raw_descriptor(), libc::O_RDONLY)?;
+                    *file = OpenedFile::new(newfile, flags);
                 }
                 libc::O_RDONLY => {}
-                _ => panic!("Unexpected flags: {:#x}", flags),
+                _ => panic!("Unexpected flags: {flags:#x}"),
             }
         }
 
@@ -1614,7 +1737,10 @@ impl PassthroughFs {
                 match flags {
                     FileFlags::ReadWrite | FileFlags::Write => {
                         // We need to get a read-only handle for this file.
-                        *file = self.open_fd(file.as_raw_descriptor(), libc::O_RDONLY)?;
+                        *file = OpenedFile::new(
+                            self.open_fd(file.as_raw_descriptor(), libc::O_RDONLY)?,
+                            libc::O_RDONLY,
+                        );
                     }
                     FileFlags::Read => {}
                 }
@@ -1791,10 +1917,15 @@ impl PassthroughFs {
             name.to_str().unwrap_or("<non UTF-8 str>")
         );
 
+        self.change_ugid_creds_for_path(ctx, &path)
+    }
+
+    /// Set host uid/gid to configured value according to path
+    fn change_ugid_creds_for_path(&self, ctx: &Context, path: &str) -> (u32, u32) {
         let is_root_path = path.is_empty();
 
-        if self.find_ugid_creds_for_path(&path, is_root_path).is_some() {
-            return self.find_ugid_creds_for_path(&path, is_root_path).unwrap();
+        if let Some(creds) = self.find_ugid_creds_for_path(path, is_root_path) {
+            return creds;
         }
 
         if let Some(perm_data) = self
@@ -1866,13 +1997,18 @@ impl PassthroughFs {
             name.to_str().unwrap_or("<non UTF-8 str>")
         );
 
+        self.change_creds_for_path(ctx, &path)
+    }
+
+    /// Set host uid/gid to configured value according to path
+    fn change_creds_for_path(&self, ctx: &Context, path: &str) -> (u32, u32) {
         for perm_data in self
             .permission_paths
             .read()
             .expect("acquire permission_paths read lock")
             .iter()
         {
-            if perm_data.need_set_permission(&path) {
+            if perm_data.need_set_permission(path) {
                 return (perm_data.host_uid, perm_data.host_gid);
             }
         }
@@ -2140,6 +2276,25 @@ fn strip_xattr_prefix(buf: &mut Vec<u8>) {
     }
 }
 
+impl Drop for PassthroughFs {
+    /// The `Drop` implementation for this struct intentionally leaks all open file descriptors.
+    /// It sets the `unsafe_leak_fd` flag on all `InodeData` and `HandleData` instances, which
+    /// causes their `drop` implementations to forget the underlying `File` objects.
+    ///
+    /// This is a deliberate performance optimization for abrupt shutdowns. It relies on the
+    /// operating system to clean up the file descriptors when the process terminates. It is
+    /// **critical** that an instance of `PassthroughFs` is only dropped immediately prior to
+    /// process termination.
+    fn drop(&mut self) {
+        let inodes = self.inodes.lock();
+        inodes.apply(|v| {
+            v.set_unsafe_leak_fd();
+        });
+        let handles = self.handles.lock();
+        handles.values().for_each(|v| v.set_unsafe_leak_fd());
+    }
+}
+
 impl FileSystem for PassthroughFs {
     type Inode = Inode;
     type Handle = Handle;
@@ -2177,10 +2332,11 @@ impl FileSystem for PassthroughFs {
             },
             Arc::new(InodeData {
                 inode: ROOT_ID,
-                file: Mutex::new((f, flags)),
+                file: Mutex::new(OpenedFile::new(f, flags)),
                 refcount: AtomicU64::new(2),
                 filetype: st.st_mode.into(),
                 path: "".to_string(),
+                unsafe_leak_fd: AtomicBool::new(false),
             }),
         );
 
@@ -2237,6 +2393,7 @@ impl FileSystem for PassthroughFs {
     }
 
     fn lookup(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
+        validate_path_component(name)?;
         let data = self.find_inode(parent)?;
         #[allow(unused_variables)]
         let path = format!(
@@ -2321,6 +2478,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         security_ctx: Option<&CStr>,
     ) -> io::Result<Entry> {
+        validate_path_component(name)?;
         let _trace = fs_trace!(self.tag, "mkdir", parent, name, mode, umask, security_ctx);
         let data = self.find_inode(parent)?;
 
@@ -2342,6 +2500,9 @@ impl FileSystem for PassthroughFs {
             let casefold_cache = self.lock_casefold_lookup_caches();
             let _scoped_umask = ScopedUmask::new(umask);
 
+            if name.to_bytes().contains(&b'/') {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
             // SAFETY: this doesn't modify any memory and we check the return value.
             syscall!(unsafe { libc::mkdirat(data.as_raw_descriptor(), name.as_ptr(), mode) })?;
             if let Some(mut c) = casefold_cache {
@@ -2352,6 +2513,7 @@ impl FileSystem for PassthroughFs {
     }
 
     fn rmdir(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
+        validate_path_component(name)?;
         let _trace = fs_trace!(self.tag, "rmdir", parent, name);
         let data = self.find_inode(parent)?;
         let casefold_cache = self.lock_casefold_lookup_caches();
@@ -2494,6 +2656,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         security_ctx: Option<&CStr>,
     ) -> io::Result<(Entry, Option<Handle>, OpenOptions)> {
+        validate_path_component(name)?;
         let _trace = fs_trace!(
             self.tag,
             "create",
@@ -2522,29 +2685,30 @@ impl FileSystem for PassthroughFs {
         let (_uid, _gid) = set_creds(uid, gid)?;
 
         let flags = self.update_open_flags(flags as i32);
-        let create_flags =
-            (flags | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW) & !libc::O_DIRECT;
+        // Mask out O_DIRECT. Also mask out O_PATH because we need to return a readable/writable
+        // file descriptor for create.
+        let create_flags = (flags | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            & !(libc::O_DIRECT | libc::O_PATH);
+        if name.to_bytes().contains(&b'/') {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
 
-        let fd = {
+        let file = {
             let _scoped_umask = ScopedUmask::new(umask);
             let casefold_cache = self.lock_casefold_lookup_caches();
 
-            // SAFETY: this doesn't modify any memory and we check the return value. We don't really
-            // check `flags` because if the kernel can't handle poorly specified flags then we have
-            // much bigger problems.
-            // TODO(b/278691962): If ascii_casefold is enabled, we need to call
-            // `get_case_unfolded_name()` to get the actual name to be created.
-            let fd = syscall!(unsafe {
-                libc::openat64(data.as_raw_descriptor(), name.as_ptr(), create_flags, mode)
-            })?;
+            let file = safe_openat2(
+                &data,
+                name,
+                create_flags,
+                Some(mode),
+                RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+            )?;
             if let Some(mut c) = casefold_cache {
                 c.insert(parent, name);
             }
-            fd
+            file
         };
-
-        // SAFETY: safe because we just opened this fd.
-        let file = unsafe { File::from_raw_descriptor(fd) };
 
         let st = stat(&file)?;
         let path = format!(
@@ -2572,6 +2736,7 @@ impl FileSystem for PassthroughFs {
     }
 
     fn unlink(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
+        validate_path_component(name)?;
         let _trace = fs_trace!(self.tag, "unlink", parent, name);
         let data = self.find_inode(parent)?;
         let casefold_cache = self.lock_casefold_lookup_caches();
@@ -2600,27 +2765,27 @@ impl FileSystem for PassthroughFs {
             let data = self.find_inode(inode)?;
 
             let mut file = data.file.lock();
-            let mut flags = file.1;
+            let mut flags = file.open_flags;
             match flags & libc::O_ACCMODE {
                 libc::O_WRONLY => {
                     flags &= !libc::O_WRONLY;
                     flags |= libc::O_RDWR;
 
                     // We need to get a readable handle for this file.
-                    let newfile = self.open_fd(file.0.as_raw_descriptor(), libc::O_RDWR)?;
-                    *file = (newfile, flags);
+                    let newfile = self.open_fd(file.as_raw_descriptor(), libc::O_RDWR)?;
+                    *file = OpenedFile::new(newfile, flags);
                 }
                 libc::O_RDONLY | libc::O_RDWR => {}
-                _ => panic!("Unexpected flags: {:#x}", flags),
+                _ => panic!("Unexpected flags: {flags:#x}"),
             }
 
-            w.write_from(&mut file.0, size as usize, offset)
+            w.write_from(file.file_mut(), size as usize, offset)
         } else {
             let _trace = fs_trace!(self.tag, "read", inode, handle, size, offset);
             let data = self.find_handle(handle, inode)?;
 
             let mut f = data.file.lock();
-            w.write_from(&mut f, size as usize, offset)
+            w.write_from(f.file_mut(), size as usize, offset)
         }
     }
 
@@ -2657,28 +2822,28 @@ impl FileSystem for PassthroughFs {
             let data = self.find_inode(inode)?;
 
             let mut file = data.file.lock();
-            let mut flags = file.1;
+            let mut flags = file.open_flags;
             match flags & libc::O_ACCMODE {
                 libc::O_RDONLY => {
                     flags &= !libc::O_RDONLY;
                     flags |= libc::O_RDWR;
 
                     // We need to get a writable handle for this file.
-                    let newfile = self.open_fd(file.0.as_raw_descriptor(), libc::O_RDWR)?;
-                    *file = (newfile, flags);
+                    let newfile = self.open_fd(file.as_raw_descriptor(), libc::O_RDWR)?;
+                    *file = OpenedFile::new(newfile, flags);
                 }
                 libc::O_WRONLY | libc::O_RDWR => {}
-                _ => panic!("Unexpected flags: {:#x}", flags),
+                _ => panic!("Unexpected flags: {flags:#x}"),
             }
 
-            r.read_to(&mut file.0, size as usize, offset)
+            r.read_to(file.file_mut(), size as usize, offset)
         } else {
             let _trace = fs_trace!(self.tag, "write", inode, handle, size, offset);
 
             let data = self.find_handle(handle, inode)?;
 
             let mut f = data.file.lock();
-            r.read_to(&mut f, size as usize, offset)
+            r.read_to(f.file_mut(), size as usize, offset)
         }
     }
 
@@ -2706,7 +2871,7 @@ impl FileSystem for PassthroughFs {
         let inode_data = self.find_inode(inode)?;
 
         enum Data<'a> {
-            Handle(MutexGuard<'a, File>),
+            Handle(MutexGuard<'a, OpenedFile>),
             ProcPath(CString),
         }
 
@@ -2823,6 +2988,8 @@ impl FileSystem for PassthroughFs {
         newname: &CStr,
         flags: u32,
     ) -> io::Result<()> {
+        validate_path_component(oldname)?;
+        validate_path_component(newname)?;
         let _trace = fs_trace!(self.tag, "rename", olddir, oldname, newdir, newname, flags);
 
         let old_inode = self.find_inode(olddir)?;
@@ -2862,6 +3029,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         security_ctx: Option<&CStr>,
     ) -> io::Result<Entry> {
+        validate_path_component(name)?;
         let _trace = fs_trace!(
             self.tag,
             "mknod",
@@ -2916,6 +3084,7 @@ impl FileSystem for PassthroughFs {
         newparent: Inode,
         newname: &CStr,
     ) -> io::Result<Entry> {
+        validate_path_component(newname)?;
         let _trace = fs_trace!(self.tag, "link", inode, newparent, newname);
         let data = self.find_inode(inode)?;
         let new_inode = self.find_inode(newparent)?;
@@ -2951,6 +3120,7 @@ impl FileSystem for PassthroughFs {
         name: &CStr,
         security_ctx: Option<&CStr>,
     ) -> io::Result<Entry> {
+        validate_path_component(name)?;
         let _trace = fs_trace!(self.tag, "symlink", parent, linkname, name, security_ctx);
         let data = self.find_inode(parent)?;
 
@@ -3153,12 +3323,12 @@ impl FileSystem for PassthroughFs {
         }
 
         let file = data.file.lock();
-        let o_path_file = (file.1 & libc::O_PATH) != 0;
+        let o_path_file = (file.open_flags & libc::O_PATH) != 0;
         if o_path_file {
             // For FDs opened with `O_PATH`, we cannot call `fsetxattr` normally. Instead we emulate
             // an _at syscall by changing the CWD to /proc, running the path based syscall, and then
             // setting the CWD back to the root directory.
-            let path = CString::new(format!("self/fd/{}", file.0.as_raw_descriptor()))
+            let path = CString::new(format!("self/fd/{}", file.as_raw_descriptor()))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
             syscall!(self.with_proc_chdir(|| {
@@ -3179,7 +3349,7 @@ impl FileSystem for PassthroughFs {
                 // SAFETY: this doesn't modify any memory and we check the return value.
                 unsafe {
                     libc::fsetxattr(
-                        file.0.as_raw_descriptor(),
+                        file.as_raw_descriptor(),
                         name.as_ptr(),
                         value.as_ptr() as *const libc::c_void,
                         value.len() as libc::size_t,
@@ -3231,12 +3401,12 @@ impl FileSystem for PassthroughFs {
         let mut buf = vec![0u8; size as usize];
 
         let file = data.file.lock();
-        let o_path_file = (file.1 & libc::O_PATH) != 0;
+        let o_path_file = (file.open_flags & libc::O_PATH) != 0;
         let res = if o_path_file {
             // For FDs opened with `O_PATH`, we cannot call `flistxattr` normally. Instead we
             // emulate an _at syscall by changing the CWD to /proc, running the path based syscall,
             // and then setting the CWD back to the root directory.
-            let path = CString::new(format!("self/fd/{}", file.0.as_raw_descriptor()))
+            let path = CString::new(format!("self/fd/{}", file.as_raw_descriptor()))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
             // SAFETY: this will only modify `buf` and we check the return value.
@@ -3252,7 +3422,7 @@ impl FileSystem for PassthroughFs {
             // SAFETY: this will only write to `buf` and we check the return value.
             syscall!(unsafe {
                 libc::flistxattr(
-                    file.0.as_raw_descriptor(),
+                    file.as_raw_descriptor(),
                     buf.as_mut_ptr() as *mut libc::c_char,
                     buf.len() as libc::size_t,
                 )
@@ -3283,12 +3453,12 @@ impl FileSystem for PassthroughFs {
         let name = self.rewrite_xattr_name(name);
 
         let file = data.file.lock();
-        let o_path_file = (file.1 & libc::O_PATH) != 0;
+        let o_path_file = (file.open_flags & libc::O_PATH) != 0;
         if o_path_file {
             // For files opened with `O_PATH`, we cannot call `fremovexattr` normally. Instead we
             // emulate an _at syscall by changing the CWD to /proc, running the path based syscall,
             // and then setting the CWD back to the root directory.
-            let path = CString::new(format!("self/fd/{}", file.0.as_raw_descriptor()))
+            let path = CString::new(format!("self/fd/{}", file.as_raw_descriptor()))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
             syscall!(self.with_proc_chdir(||
@@ -3298,7 +3468,7 @@ impl FileSystem for PassthroughFs {
             // For regular files and directories, we can just use fremovexattr.
             syscall!(
                 // SAFETY: this doesn't modify any memory and we check the return value.
-                unsafe { libc::fremovexattr(file.0.as_raw_descriptor(), name.as_ptr()) }
+                unsafe { libc::fremovexattr(file.as_raw_descriptor(), name.as_ptr()) }
             )?;
         }
 
@@ -3322,18 +3492,18 @@ impl FileSystem for PassthroughFs {
             {
                 // fallocate needs a writable fd
                 let mut file = data.file.lock();
-                let mut flags = file.1;
+                let mut flags = file.open_flags;
                 match flags & libc::O_ACCMODE {
                     libc::O_RDONLY => {
                         flags &= !libc::O_RDONLY;
                         flags |= libc::O_RDWR;
 
                         // We need to get a writable handle for this file.
-                        let newfile = self.open_fd(file.0.as_raw_descriptor(), libc::O_RDWR)?;
-                        *file = (newfile, flags);
+                        let newfile = self.open_fd(file.as_raw_descriptor(), libc::O_RDWR)?;
+                        *file = OpenedFile::new(newfile, flags);
                     }
                     libc::O_WRONLY | libc::O_RDWR => {}
-                    _ => panic!("Unexpected flags: {:#x}", flags),
+                    _ => panic!("Unexpected flags: {flags:#x}"),
                 }
             }
 
@@ -3463,12 +3633,22 @@ impl FileSystem for PassthroughFs {
             length,
             flags
         );
+        let dst_inode_data = self.find_inode(inode_dst)?;
+
+        #[allow(unused_variables)]
+        #[cfg(feature = "arc_quota")]
+        let (uid, gid) = self.change_creds_for_path(&ctx, &dst_inode_data.path);
+        #[cfg(feature = "fs_runtime_ugid_map")]
+        let (uid, gid) = self.change_ugid_creds_for_path(&ctx, &dst_inode_data.path);
+        #[cfg(not(feature = "fs_permission_translation"))]
+        let (uid, gid) = (ctx.uid, ctx.gid);
+
         // We need to change credentials during a write so that the kernel will remove setuid or
         // setgid bits from the file if it was written to by someone other than the owner.
-        let (_uid, _gid) = set_creds(ctx.uid, ctx.gid)?;
+        let (_uid, _gid) = set_creds(uid, gid)?;
         let (src_data, dst_data): (Arc<dyn AsRawDescriptor>, Arc<dyn AsRawDescriptor>) =
             if self.zero_message_open.load(Ordering::Relaxed) {
-                (self.find_inode(inode_src)?, self.find_inode(inode_dst)?)
+                (self.find_inode(inode_src)?, dst_inode_data)
             } else {
                 (
                     self.find_handle(handle_src, inode_src)?,
@@ -3534,7 +3714,7 @@ impl FileSystem for PassthroughFs {
 
         if self.zero_message_open.load(Ordering::Relaxed) {
             let mut file = data.file.lock();
-            let mut open_flags = file.1;
+            let mut open_flags = file.open_flags;
             match (mmap_flags, open_flags & libc::O_ACCMODE) {
                 (libc::O_RDONLY, libc::O_WRONLY)
                 | (libc::O_RDWR, libc::O_RDONLY)
@@ -3543,18 +3723,15 @@ impl FileSystem for PassthroughFs {
                     open_flags &= !libc::O_ACCMODE;
                     open_flags |= libc::O_RDWR;
 
-                    let newfile = self.open_fd(file.0.as_raw_descriptor(), libc::O_RDWR)?;
-                    *file = (newfile, open_flags);
+                    let newfile = self.open_fd(file.as_raw_descriptor(), libc::O_RDWR)?;
+                    *file = OpenedFile::new(newfile, open_flags);
                 }
                 (libc::O_RDONLY, libc::O_RDONLY)
                 | (libc::O_RDONLY, libc::O_RDWR)
                 | (libc::O_RDWR, libc::O_RDWR) => {}
-                (m, o) => panic!(
-                    "Unexpected combination of access flags: ({:#x}, {:#x})",
-                    m, o
-                ),
+                (m, o) => panic!("Unexpected combination of access flags: ({m:#x}, {o:#x})"),
             }
-            mapper.map(mem_offset, size, &file.0, file_offset, prot)
+            mapper.map(mem_offset, size, file.file(), file_offset, prot)
         } else {
             let file = self.open_inode(&data, mmap_flags | libc::O_NONBLOCK)?;
             mapper.map(mem_offset, size, &file, file_offset, prot)
@@ -3583,6 +3760,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         security_ctx: Option<&CStr>,
     ) -> io::Result<(Entry, Option<Self::Handle>, OpenOptions)> {
+        validate_path_component(name)?;
         let _trace = fs_trace!(
             self.tag,
             "atomic_open",
@@ -3799,14 +3977,15 @@ mod tests {
     fn symlink(
         fs: &PassthroughFs,
         linkname: &Path,
-        name: &Path,
+        path: &Path,
         security_ctx: Option<&CStr>,
     ) -> io::Result<Entry> {
-        let inode = 1;
+        let parent = path.parent().unwrap();
+        let filename = CString::new(path.file_name().unwrap().to_str().unwrap()).unwrap();
+        let parent_inode = lookup(fs, parent)?;
         let ctx = get_context();
-        let name = CString::new(name.to_str().unwrap()).unwrap();
         let linkname = CString::new(linkname.to_str().unwrap()).unwrap();
-        fs.symlink(ctx, &linkname, inode, &name, security_ctx)
+        fs.symlink(ctx, &linkname, parent_inode, &filename, security_ctx)
     }
 
     // In this ioctl inode,handle,flags,arg and out_size is irrelavant, set to empty value.
@@ -4645,6 +4824,80 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fs_permission_translation")]
+    fn test_copy_file_range_path_mapping() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let real_ctx = get_context();
+        let temp_dir = TempDir::new().unwrap();
+        let dir_path = temp_dir.path().join("dir");
+        create_test_data(&temp_dir, &["dir"], &["src.txt", "dir/dst.txt"]);
+
+        let cfg = Config {
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new("tag", cfg).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+
+        // Use a fake UID in the context that would normally fail set_creds()
+        let mut fake_ctx = real_ctx;
+        fake_ctx.uid = 9999;
+        fake_ctx.gid = 9999;
+
+        // Create mapping: mapping the fake guest UID to the REAL host UID.
+        // If the mapping works, copy_file_range will use real_ctx.uid and succeed.
+        // If the mapping is ignored, it will use fake_ctx.uid (9999) and set_creds will fail with
+        // EPERM.
+        let permission_data = PermissionData {
+            guest_uid: fake_ctx.uid,
+            guest_gid: fake_ctx.gid,
+            host_uid: real_ctx.uid,
+            host_gid: real_ctx.gid,
+            umask: 0,
+            perm_path: dir_path.to_string_lossy().into_owned(),
+        };
+        fs.permission_paths.write().unwrap().push(permission_data);
+
+        let src_path = temp_dir.path().join("src.txt");
+        let dst_path = dir_path.join("dst.txt");
+
+        std::fs::write(&src_path, b"hello world").unwrap();
+
+        let src_inode = lookup(&fs, &src_path).unwrap();
+        let dst_inode = lookup(&fs, &dst_path).unwrap();
+
+        // Open files to get handles.
+        // Note: we use real_ctx here to ensure file handles are opened successfully.
+        // The copy_file_range call itself will use fake_ctx.
+        let (src_handle, _) = fs
+            .open(real_ctx, src_inode, libc::O_RDONLY as u32)
+            .expect("open src");
+        let (dst_handle, _) = fs
+            .open(real_ctx, dst_inode, libc::O_WRONLY as u32)
+            .expect("open dst");
+
+        let src_handle = src_handle.unwrap();
+        let dst_handle = dst_handle.unwrap();
+
+        // Execute copy_file_range with fake_ctx.
+        // This will only succeed if change_creds_for_path correctly translates 9999 -> real_uid.
+        let result = fs.copy_file_range(
+            fake_ctx, src_inode, src_handle, 0, dst_inode, dst_handle, 0, 5, 0,
+        );
+
+        assert!(
+            result.is_ok(),
+            "copy_file_range failed: {:?}. Mapping might not be applied.",
+            result.err()
+        );
+        assert_eq!(result.unwrap(), 5);
+
+        let content = std::fs::read(&dst_path).unwrap();
+        assert_eq!(&content[0..5], b"hello");
+    }
+
+    #[test]
     #[cfg(feature = "arc_quota")]
     fn set_path_xattr_ioctl_valid_data() {
         // Since PassthroughFs may executes process-wide operations such as `fchdir`, acquire
@@ -4887,7 +5140,7 @@ mod tests {
 
         let inodes = fs.inodes.lock();
         let data = inodes.get(&entry.inode).unwrap();
-        let flags = data.file.lock().1;
+        let flags = data.file.lock().open_flags;
         if writeback {
             // When writeback is enabled, O_APPEND must be handled by the guest kernel.
             // So, it must be cleared.
@@ -4906,5 +5159,32 @@ mod tests {
     #[test]
     fn test_atomic_open_create_o_append_writeback() {
         atomic_open_create_o_append(true);
+    }
+
+    #[test]
+    fn test_lookup_dotdot_escape() {
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+        let temp_dir = TempDir::new().unwrap();
+        let root_path = temp_dir.path().join("root");
+        std::fs::create_dir(&root_path).unwrap();
+
+        // Create a secret file in the parent of root
+        let secret_file = temp_dir.path().join("secret.txt");
+        std::fs::write(&secret_file, "top secret").unwrap();
+
+        let cfg = Config {
+            ..Default::default()
+        };
+        let mut fs = PassthroughFs::new("tag", cfg).unwrap();
+        fs.set_root_dir(root_path.to_str().unwrap().to_string())
+            .unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        let ctx = get_context();
+
+        // 1. Lookup ".." from root (inode 1)
+        let dotdot = c"..";
+        let res = fs.lookup(ctx, 1, dotdot);
+        assert!(res.is_err(), "Lookup .. should be blocked!");
     }
 }

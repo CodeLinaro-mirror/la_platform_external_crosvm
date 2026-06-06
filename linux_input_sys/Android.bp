@@ -22,9 +22,7 @@ rust_library {
     crate_root: "src/lib.rs",
     edition: "2021",
     rustlibs: [
-        "libbase_rust",
         "libdata_model",
-        "liblibc",
         "libzerocopy",
     ],
     apex_available: ["com.android.virt"],

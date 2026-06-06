@@ -10,6 +10,7 @@ use base::Event;
 use base::RawDescriptor;
 use base::Tube;
 use bit_field::*;
+use vm_control::PciId;
 use vm_control::VmIrqRequest;
 use vm_control::VmIrqResponse;
 use zerocopy::FromBytes;
@@ -57,6 +58,7 @@ pub struct MsiConfig {
     gsi: Option<u32>,
     device_id: u32,
     device_name: String,
+    pci_address: Option<resources::PciAddress>,
 }
 
 impl MsiConfig {
@@ -85,7 +87,13 @@ impl MsiConfig {
             gsi: None,
             device_id,
             device_name,
+            pci_address: None,
         }
+    }
+
+    /// PCI address of the associated device.
+    pub fn set_pci_address(&mut self, pci_address: resources::PciAddress) {
+        self.pci_address = Some(pci_address);
     }
 
     fn len(&self) -> u32 {
@@ -178,10 +186,18 @@ impl MsiConfig {
                 return;
             }
         };
+        // Only used on aarch64, but make sure it is initialized correctly on all archs for better
+        // test coverage.
+        #[allow(unused_variables)]
+        let pci_address = self
+            .pci_address
+            .expect("MsixConfig: must call set_pci_address before config writes");
         if let Err(e) = self.vm_socket_irq.send(&VmIrqRequest::AddMsiRoute {
             gsi,
             msi_address: self.address,
             msi_data: self.data.into(),
+            #[cfg(target_arch = "aarch64")]
+            pci_address,
         }) {
             error!("failed to send AddMsiRoute request at {:?}", e);
             return;
@@ -207,7 +223,7 @@ impl MsiConfig {
 
         let request = VmIrqRequest::AllocateOneMsi {
             irqfd,
-            device_id: self.device_id,
+            device_id: PciId::from(self.device_id).into(),
             queue_id: 0,
             device_name: self.device_name.clone(),
         };
@@ -355,7 +371,7 @@ const MSI_CONFIG_READ_MASK: [u32; MSI_LENGTH_64BIT_WITH_MASK as usize / 4] =
 
 impl PciCapConfig for MsiConfig {
     fn read_mask(&self) -> &'static [u32] {
-        let num_regs = (self.len() + 3) / 4;
+        let num_regs = self.len().div_ceil(4);
         &MSI_CONFIG_READ_MASK[0..(num_regs as usize)]
     }
 

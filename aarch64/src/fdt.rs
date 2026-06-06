@@ -17,8 +17,6 @@ use arch::fdt::ReservedMemoryRegion;
 use arch::serial::SerialDeviceInfo;
 use arch::CpuSet;
 use arch::DtbOverlay;
-#[cfg(any(target_os = "android", target_os = "linux"))]
-use arch::PlatformBusResources;
 use base::open_file_or_duplicate;
 use cros_fdt::Error;
 use cros_fdt::Fdt;
@@ -29,12 +27,11 @@ use devices::pl030::PL030_AMBA_ID;
 use devices::IommuDevType;
 use devices::PciAddress;
 use devices::PciInterruptPin;
+use devices::PlatformBusResources;
 use hypervisor::PsciVersion;
 use hypervisor::VmAArch64;
 use hypervisor::PSCI_0_2;
 use hypervisor::PSCI_1_0;
-use rand::rngs::OsRng;
-use rand::RngCore;
 use resources::AddressRange;
 use vm_memory::GuestAddress;
 use vm_memory::GuestMemory;
@@ -44,6 +41,8 @@ use crate::AARCH64_GIC_CPUI_BASE;
 use crate::AARCH64_GIC_CPUI_SIZE;
 use crate::AARCH64_GIC_DIST_BASE;
 use crate::AARCH64_GIC_DIST_SIZE;
+use crate::AARCH64_GIC_ITS_BASE;
+use crate::AARCH64_GIC_ITS_SIZE;
 use crate::AARCH64_GIC_REDIST_SIZE;
 use crate::AARCH64_PMU_IRQ;
 // These are RTC related constants
@@ -61,6 +60,7 @@ use crate::AARCH64_VMWDT_IRQ;
 // If we had a more complex interrupt architecture, then we'd need an enum for
 // these.
 const PHANDLE_GIC: u32 = 1;
+const PHANDLE_GIC_ITS: u32 = 3;
 const PHANDLE_RESTRICTED_DMA_POOL: u32 = 2;
 
 // CPUs are assigned phandles starting with this number.
@@ -70,6 +70,8 @@ const PHANDLE_OPP_DOMAIN_BASE: u32 = 0x1000;
 
 // pKVM pvIOMMUs are assigned phandles starting with this number.
 const PHANDLE_PKVM_PVIOMMU: u32 = 0x2000;
+// pKVM power domains are assigned phandles starting with this number.
+const PHANDLE_PKVM_POWER_DOMAINS: u32 = 0x2800;
 
 // These are specified by the Linux GIC bindings
 const GIC_FDT_IRQ_NUM_CELLS: u32 = 3;
@@ -83,60 +85,60 @@ const IRQ_TYPE_LEVEL_LOW: u32 = 0x00000008;
 
 fn create_cpu_nodes(
     fdt: &mut Fdt,
-    num_cpus: u32,
+    num_vcpus: u32,
     cpu_mpidr_generator: &impl Fn(usize) -> Option<u64>,
-    cpu_clusters: Vec<CpuSet>,
-    cpu_capacity: BTreeMap<usize, u32>,
-    dynamic_power_coefficient: BTreeMap<usize, u32>,
-    cpu_frequencies: BTreeMap<usize, Vec<u32>>,
+    vcpu_clusters: Vec<CpuSet>,
+    vcpu_properties: &BTreeMap<usize, arch::VcpuProperties>,
 ) -> Result<()> {
     let root_node = fdt.root_mut();
     let cpus_node = root_node.subnode_mut("cpus")?;
     cpus_node.set_prop("#address-cells", 0x1u32)?;
     cpus_node.set_prop("#size-cells", 0x0u32)?;
 
-    for cpu_id in 0..num_cpus {
+    for vcpu_id in 0..num_vcpus {
         let reg = u32::try_from(
-            cpu_mpidr_generator(cpu_id.try_into().unwrap()).ok_or(Error::PropertyValueInvalid)?,
+            cpu_mpidr_generator(vcpu_id.try_into().unwrap()).ok_or(Error::PropertyValueInvalid)?,
         )
         .map_err(|_| Error::PropertyValueTooLarge)?;
-        let cpu_name = format!("cpu@{:x}", reg);
+        let cpu_name = format!("cpu@{reg:x}");
         let cpu_node = cpus_node.subnode_mut(&cpu_name)?;
         cpu_node.set_prop("device_type", "cpu")?;
         cpu_node.set_prop("compatible", "arm,armv8")?;
-        if num_cpus > 1 {
+        if num_vcpus > 1 {
             cpu_node.set_prop("enable-method", "psci")?;
         }
         cpu_node.set_prop("reg", reg)?;
-        cpu_node.set_prop("phandle", PHANDLE_CPU0 + cpu_id)?;
+        cpu_node.set_prop("phandle", PHANDLE_CPU0 + vcpu_id)?;
 
-        if let Some(pwr_coefficient) = dynamic_power_coefficient.get(&(cpu_id as usize)) {
-            cpu_node.set_prop("dynamic-power-coefficient", *pwr_coefficient)?;
-        }
-        if let Some(capacity) = cpu_capacity.get(&(cpu_id as usize)) {
-            cpu_node.set_prop("capacity-dmips-mhz", *capacity)?;
-        }
-        // Placed inside cpu nodes for ease of parsing for some secure firmwares(PvmFw).
-        if let Some(frequencies) = cpu_frequencies.get(&(cpu_id as usize)) {
-            cpu_node.set_prop("operating-points-v2", PHANDLE_OPP_DOMAIN_BASE + cpu_id)?;
-            let opp_table_node = cpu_node.subnode_mut(&format!("opp_table{}", cpu_id))?;
-            opp_table_node.set_prop("phandle", PHANDLE_OPP_DOMAIN_BASE + cpu_id)?;
-            opp_table_node.set_prop("compatible", "operating-points-v2")?;
-            for freq in frequencies.iter() {
-                let opp_hz = (*freq) as u64 * 1000;
-                let opp_node = opp_table_node.subnode_mut(&format!("opp{}", opp_hz))?;
-                opp_node.set_prop("opp-hz", opp_hz)?;
+        if let Some(props) = vcpu_properties.get(&(vcpu_id as usize)) {
+            if let Some(pwr_coefficient) = props.dynamic_power_coefficient {
+                cpu_node.set_prop("dynamic-power-coefficient", pwr_coefficient)?;
+            }
+            if let Some(capacity) = props.capacity {
+                cpu_node.set_prop("capacity-dmips-mhz", capacity)?;
+            }
+            // Placed inside cpu nodes for ease of parsing for some secure firmwares(PvmFw).
+            if !props.frequencies.is_empty() {
+                cpu_node.set_prop("operating-points-v2", PHANDLE_OPP_DOMAIN_BASE + vcpu_id)?;
+                let opp_table_node = cpu_node.subnode_mut(&format!("opp_table{vcpu_id}"))?;
+                opp_table_node.set_prop("phandle", PHANDLE_OPP_DOMAIN_BASE + vcpu_id)?;
+                opp_table_node.set_prop("compatible", "operating-points-v2")?;
+                for freq in props.frequencies.iter() {
+                    let opp_hz = (*freq) as u64 * 1000;
+                    let opp_node = opp_table_node.subnode_mut(&format!("opp{opp_hz}"))?;
+                    opp_node.set_prop("opp-hz", opp_hz)?;
+                }
             }
         }
     }
 
-    if !cpu_clusters.is_empty() {
+    if !vcpu_clusters.is_empty() {
         let cpu_map_node = cpus_node.subnode_mut("cpu-map")?;
-        for (cluster_idx, cpus) in cpu_clusters.iter().enumerate() {
-            let cluster_node = cpu_map_node.subnode_mut(&format!("cluster{}", cluster_idx))?;
-            for (core_idx, cpu_id) in cpus.iter().enumerate() {
-                let core_node = cluster_node.subnode_mut(&format!("core{}", core_idx))?;
-                core_node.set_prop("cpu", PHANDLE_CPU0 + *cpu_id as u32)?;
+        for (cluster_idx, vcpus) in vcpu_clusters.iter().enumerate() {
+            let cluster_node = cpu_map_node.subnode_mut(&format!("cluster{cluster_idx}"))?;
+            for (core_idx, vcpu_id) in vcpus.iter().enumerate() {
+                let core_node = cluster_node.subnode_mut(&format!("core{core_idx}"))?;
+                core_node.set_prop("cpu", PHANDLE_CPU0 + *vcpu_id as u32)?;
             }
         }
     }
@@ -144,14 +146,19 @@ fn create_cpu_nodes(
     Ok(())
 }
 
-fn create_gic_node(fdt: &mut Fdt, is_gicv3: bool, num_cpus: u64) -> Result<()> {
+fn create_gic_node(
+    fdt: &mut Fdt,
+    is_gicv3: bool,
+    has_vgic_its: bool,
+    num_vcpus: u64,
+) -> Result<()> {
     let mut gic_reg_prop = [AARCH64_GIC_DIST_BASE, AARCH64_GIC_DIST_SIZE, 0, 0];
 
     let intc_node = fdt.root_mut().subnode_mut("intc")?;
     if is_gicv3 {
         intc_node.set_prop("compatible", "arm,gic-v3")?;
-        gic_reg_prop[2] = AARCH64_GIC_DIST_BASE - (AARCH64_GIC_REDIST_SIZE * num_cpus);
-        gic_reg_prop[3] = AARCH64_GIC_REDIST_SIZE * num_cpus;
+        gic_reg_prop[2] = AARCH64_GIC_DIST_BASE - (AARCH64_GIC_REDIST_SIZE * num_vcpus);
+        gic_reg_prop[3] = AARCH64_GIC_REDIST_SIZE * num_vcpus;
     } else {
         intc_node.set_prop("compatible", "arm,cortex-a15-gic")?;
         gic_reg_prop[2] = AARCH64_GIC_CPUI_BASE;
@@ -163,22 +170,33 @@ fn create_gic_node(fdt: &mut Fdt, is_gicv3: bool, num_cpus: u64) -> Result<()> {
     intc_node.set_prop("phandle", PHANDLE_GIC)?;
     intc_node.set_prop("#address-cells", 2u32)?;
     intc_node.set_prop("#size-cells", 2u32)?;
+
+    if has_vgic_its {
+        intc_node.set_prop("ranges", ())?;
+        let its_node = intc_node.subnode_mut("msic")?;
+        its_node.set_prop("compatible", "arm,gic-v3-its")?;
+        its_node.set_prop("msi-controller", ())?;
+        its_node.set_prop("phandle", PHANDLE_GIC_ITS)?;
+        its_node.set_prop("reg", &[AARCH64_GIC_ITS_BASE, AARCH64_GIC_ITS_SIZE])?;
+    }
+
     add_symbols_entry(fdt, "intc", "/intc")?;
+
     Ok(())
 }
 
-fn create_timer_node(fdt: &mut Fdt, num_cpus: u32) -> Result<()> {
+fn create_timer_node(fdt: &mut Fdt, num_vcpus: u32) -> Result<()> {
     // These are fixed interrupt numbers for the timer device.
     let irqs = [13, 14, 11, 10];
     let compatible = "arm,armv8-timer";
-    let cpu_mask: u32 =
-        (((1 << num_cpus) - 1) << GIC_FDT_IRQ_PPI_CPU_SHIFT) & GIC_FDT_IRQ_PPI_CPU_MASK;
+    let vcpu_mask: u32 =
+        (((1 << num_vcpus) - 1) << GIC_FDT_IRQ_PPI_CPU_SHIFT) & GIC_FDT_IRQ_PPI_CPU_MASK;
 
     let mut timer_reg_cells = Vec::new();
     for &irq in &irqs {
         timer_reg_cells.push(GIC_FDT_IRQ_TYPE_PPI);
         timer_reg_cells.push(irq);
-        timer_reg_cells.push(cpu_mask | IRQ_TYPE_LEVEL_LOW);
+        timer_reg_cells.push(vcpu_mask | IRQ_TYPE_LEVEL_LOW);
     }
 
     let timer_node = fdt.root_mut().subnode_mut("timer")?;
@@ -188,34 +206,34 @@ fn create_timer_node(fdt: &mut Fdt, num_cpus: u32) -> Result<()> {
     Ok(())
 }
 
-fn create_virt_cpufreq_node(fdt: &mut Fdt, num_cpus: u64) -> Result<()> {
+fn create_virt_cpufreq_node(fdt: &mut Fdt, num_vcpus: u64) -> Result<()> {
     let compatible = "virtual,android-v-only-cpufreq";
     let vcf_node = fdt.root_mut().subnode_mut("cpufreq")?;
-    let reg = [AARCH64_VIRTFREQ_BASE, AARCH64_VIRTFREQ_SIZE * num_cpus];
+    let reg = [AARCH64_VIRTFREQ_BASE, AARCH64_VIRTFREQ_SIZE * num_vcpus];
 
     vcf_node.set_prop("compatible", compatible)?;
     vcf_node.set_prop("reg", &reg)?;
     Ok(())
 }
 
-fn create_virt_cpufreq_v2_node(fdt: &mut Fdt, num_cpus: u64) -> Result<()> {
+fn create_virt_cpufreq_v2_node(fdt: &mut Fdt, num_vcpus: u64) -> Result<()> {
     let compatible = "qemu,virtual-cpufreq";
     let vcf_node = fdt.root_mut().subnode_mut("cpufreq")?;
-    let reg = [AARCH64_VIRTFREQ_BASE, AARCH64_VIRTFREQ_V2_SIZE * num_cpus];
+    let reg = [AARCH64_VIRTFREQ_BASE, AARCH64_VIRTFREQ_V2_SIZE * num_vcpus];
 
     vcf_node.set_prop("compatible", compatible)?;
     vcf_node.set_prop("reg", &reg)?;
     Ok(())
 }
 
-fn create_pmu_node(fdt: &mut Fdt, num_cpus: u32) -> Result<()> {
+fn create_pmu_node(fdt: &mut Fdt, num_vcpus: u32) -> Result<()> {
     let compatible = "arm,armv8-pmuv3";
-    let cpu_mask: u32 =
-        (((1 << num_cpus) - 1) << GIC_FDT_IRQ_PPI_CPU_SHIFT) & GIC_FDT_IRQ_PPI_CPU_MASK;
+    let vcpu_mask: u32 =
+        (((1 << num_vcpus) - 1) << GIC_FDT_IRQ_PPI_CPU_SHIFT) & GIC_FDT_IRQ_PPI_CPU_MASK;
     let irq = [
         GIC_FDT_IRQ_TYPE_PPI,
         AARCH64_PMU_IRQ,
-        cpu_mask | IRQ_TYPE_LEVEL_HIGH,
+        vcpu_mask | IRQ_TYPE_LEVEL_HIGH,
     ];
 
     let pmu_node = fdt.root_mut().subnode_mut("pmu")?;
@@ -228,9 +246,7 @@ fn create_serial_node(fdt: &mut Fdt, addr: u64, size: u64, irq: u32) -> Result<(
     let serial_reg_prop = [addr, size];
     let irq = [GIC_FDT_IRQ_TYPE_SPI, irq, IRQ_TYPE_EDGE_RISING];
 
-    let serial_node = fdt
-        .root_mut()
-        .subnode_mut(&format!("U6_16550A@{:x}", addr))?;
+    let serial_node = fdt.root_mut().subnode_mut(&format!("U6_16550A@{addr:x}"))?;
     serial_node.set_prop("compatible", "ns16550a")?;
     serial_node.set_prop("reg", &serial_reg_prop)?;
     serial_node.set_prop("clock-frequency", AARCH64_SERIAL_SPEED)?;
@@ -278,7 +294,7 @@ fn create_psci_node(fdt: &mut Fdt, version: &PsciVersion) -> Result<()> {
 fn create_chosen_node(
     fdt: &mut Fdt,
     cmdline: &str,
-    initrd: Option<(GuestAddress, usize)>,
+    initrd: Option<(GuestAddress, u32)>,
     stdout_path: Option<&str>,
 ) -> Result<()> {
     let chosen_node = fdt.root_mut().subnode_mut("chosen")?;
@@ -289,13 +305,10 @@ fn create_chosen_node(
         chosen_node.set_prop("stdout-path", stdout_path)?;
     }
 
-    let mut kaslr_seed_bytes = [0u8; 8];
-    OsRng.fill_bytes(&mut kaslr_seed_bytes);
-    let kaslr_seed = u64::from_le_bytes(kaslr_seed_bytes);
+    let kaslr_seed: u64 = rand::random();
     chosen_node.set_prop("kaslr-seed", kaslr_seed)?;
 
-    let mut rng_seed_bytes = [0u8; 256];
-    OsRng.fill_bytes(&mut rng_seed_bytes);
+    let rng_seed_bytes: [u8; 256] = rand::random();
     chosen_node.set_prop("rng-seed", &rng_seed_bytes)?;
 
     if let Some((initrd_addr, initrd_size)) = initrd {
@@ -361,6 +374,20 @@ fn create_pkvm_pviommu_node(fdt: &mut Fdt, index: usize, id: u32) -> Result<u32>
     Ok(phandle)
 }
 
+fn create_pkvm_power_domain_node(fdt: &mut Fdt, index: usize) -> Result<u32> {
+    let name = format!("dev_pd{index}");
+    let phandle = PHANDLE_PKVM_POWER_DOMAINS
+        .checked_add(index.try_into().unwrap())
+        .unwrap();
+
+    let iommu_node = fdt.root_mut().subnode_mut(&name)?;
+    iommu_node.set_prop("phandle", phandle)?;
+    iommu_node.set_prop("#power-domain-cells", 0u32)?;
+    iommu_node.set_prop("compatible", "pkvm,device-power")?;
+
+    Ok(phandle)
+}
+
 /// PCI host controller address range.
 ///
 /// This represents a single entry in the "ranges" property for a PCI host controller.
@@ -419,6 +446,7 @@ fn create_pci_nodes(
     cfg: PciConfigRegion,
     ranges: &[PciRange],
     dma_pool_phandle: Option<u32>,
+    msi_parent_phandle: Option<u32>,
 ) -> Result<()> {
     // Add devicetree nodes describing a PCI generic host controller.
     // See Documentation/devicetree/bindings/pci/host-generic-pci.txt in the kernel
@@ -491,6 +519,9 @@ fn create_pci_nodes(
     if let Some(dma_pool_phandle) = dma_pool_phandle {
         pci_node.set_prop("memory-region", dma_pool_phandle)?;
     }
+    if let Some(msi_parent_phandle) = msi_parent_phandle {
+        pci_node.set_prop("msi-parent", msi_parent_phandle)?;
+    }
     Ok(())
 }
 
@@ -506,7 +537,7 @@ fn create_rtc_node(fdt: &mut Fdt) -> Result<()> {
     clock_node.set_prop("clock-frequency", 3141592u32)?;
     clock_node.set_prop("phandle", CLK_PHANDLE)?;
 
-    let rtc_name = format!("rtc@{:x}", AARCH64_RTC_ADDR);
+    let rtc_name = format!("rtc@{AARCH64_RTC_ADDR:x}");
     let reg = [AARCH64_RTC_ADDR, AARCH64_RTC_SIZE];
     let irq = [GIC_FDT_IRQ_TYPE_SPI, AARCH64_RTC_IRQ, IRQ_TYPE_LEVEL_HIGH];
 
@@ -537,15 +568,15 @@ fn create_battery_node(fdt: &mut Fdt, mmio_base: u64, irq: u32) -> Result<()> {
     Ok(())
 }
 
-fn create_vmwdt_node(fdt: &mut Fdt, vmwdt_cfg: VmWdtConfig, num_cpus: u32) -> Result<()> {
+fn create_vmwdt_node(fdt: &mut Fdt, vmwdt_cfg: VmWdtConfig, num_vcpus: u32) -> Result<()> {
     let vmwdt_name = format!("vmwdt@{:x}", vmwdt_cfg.base);
     let reg = [vmwdt_cfg.base, vmwdt_cfg.size];
-    let cpu_mask: u32 =
-        (((1 << num_cpus) - 1) << GIC_FDT_IRQ_PPI_CPU_SHIFT) & GIC_FDT_IRQ_PPI_CPU_MASK;
+    let vcpu_mask: u32 =
+        (((1 << num_vcpus) - 1) << GIC_FDT_IRQ_PPI_CPU_SHIFT) & GIC_FDT_IRQ_PPI_CPU_MASK;
     let irq = [
         GIC_FDT_IRQ_TYPE_PPI,
         AARCH64_VMWDT_IRQ,
-        cpu_mask | IRQ_TYPE_EDGE_RISING,
+        vcpu_mask | IRQ_TYPE_EDGE_RISING,
     ];
 
     let vmwdt_node = fdt.root_mut().subnode_mut(&vmwdt_name)?;
@@ -583,7 +614,7 @@ fn add_symbols_entry(fdt: &mut Fdt, symbol: &str, path: &str) -> Result<()> {
 /// * `pci_irqs` - List of PCI device address to PCI interrupt number and pin mappings
 /// * `pci_cfg` - Location of the memory-mapped PCI configuration space.
 /// * `pci_ranges` - Memory ranges accessible via the PCI host controller.
-/// * `num_cpus` - Number of virtual CPUs the guest will have
+/// * `num_vcpus` - Number of virtual CPUs the guest will have
 /// * `fdt_address` - The offset into physical memory for the device tree
 /// * `cmdline` - The kernel commandline
 /// * `initrd` - An optional tuple of initrd guest physical address and size
@@ -601,20 +632,18 @@ pub fn create_fdt(
     pci_irqs: Vec<(PciAddress, u32, PciInterruptPin)>,
     pci_cfg: PciConfigRegion,
     pci_ranges: &[PciRange],
-    #[cfg(any(target_os = "android", target_os = "linux"))] platform_dev_resources: Vec<
-        PlatformBusResources,
-    >,
-    num_cpus: u32,
+    platform_dev_resources: Vec<PlatformBusResources>,
+    num_vcpus: u32,
     cpu_mpidr_generator: &impl Fn(usize) -> Option<u64>,
-    cpu_clusters: Vec<CpuSet>,
-    cpu_capacity: BTreeMap<usize, u32>,
-    cpu_frequencies: BTreeMap<usize, Vec<u32>>,
+    vcpu_clusters: Vec<CpuSet>,
+    vcpu_properties: BTreeMap<usize, arch::VcpuProperties>,
     fdt_address: GuestAddress,
     cmdline: &str,
     kernel_region: AddressRange,
-    initrd: Option<(GuestAddress, usize)>,
+    initrd: Option<(GuestAddress, u32)>,
     android_fstab: Option<File>,
     is_gicv3: bool,
+    has_vgic_its: bool,
     use_pmu: bool,
     psci_version: PsciVersion,
     swiotlb: Option<(Option<GuestAddress>, u64)>,
@@ -622,7 +651,6 @@ pub fn create_fdt(
     vmwdt_cfg: VmWdtConfig,
     dump_device_tree_blob: Option<PathBuf>,
     vm_generator: &impl Fn(&mut Fdt, &BTreeMap<&str, u32>) -> cros_fdt::Result<()>,
-    dynamic_power_coefficient: BTreeMap<usize, u32>,
     device_tree_overlays: Vec<DtbOverlay>,
     serial_devices: &[SerialDeviceInfo],
     virt_cpufreq_v2: bool,
@@ -650,6 +678,15 @@ pub fn create_fdt(
     create_memory_node(&mut fdt, guest_mem)?;
 
     let dma_pool_phandle = if let Some((swiotlb_addr, swiotlb_size)) = swiotlb {
+        // Some guests require this to be at least as big as their page size. Since we don't detect
+        // the guest page size right now, set it to 64k as a catch all. Note that the size is
+        // always in MBs, so the extra alignment is unlikely to have a negative effect.
+        let alignment = 64 * 1024;
+        assert!(swiotlb_size % alignment == 0);
+        if let Some(swiotlb_addr) = swiotlb_addr {
+            assert!(swiotlb_addr.0 % alignment == 0);
+        }
+
         let phandle = PHANDLE_RESTRICTED_DMA_POOL;
         reserved_memory_regions.push(ReservedMemoryRegion {
             address: swiotlb_addr,
@@ -657,7 +694,7 @@ pub fn create_fdt(
             phandle: Some(phandle),
             name: "restricted_dma_reserved",
             compatible: Some("restricted-dma-pool"),
-            alignment: Some(base::pagesize() as u64),
+            alignment: Some(alignment),
             no_map: false,
         });
         phandles.insert("restricted_dma_reserved", phandle);
@@ -670,55 +707,72 @@ pub fn create_fdt(
 
     create_cpu_nodes(
         &mut fdt,
-        num_cpus,
+        num_vcpus,
         cpu_mpidr_generator,
-        cpu_clusters,
-        cpu_capacity,
-        dynamic_power_coefficient,
-        cpu_frequencies.clone(),
+        vcpu_clusters,
+        &vcpu_properties,
     )?;
-    create_gic_node(&mut fdt, is_gicv3, num_cpus as u64)?;
-    create_timer_node(&mut fdt, num_cpus)?;
+    create_gic_node(&mut fdt, is_gicv3, has_vgic_its, num_vcpus as u64)?;
+    create_timer_node(&mut fdt, num_vcpus)?;
     if use_pmu {
-        create_pmu_node(&mut fdt, num_cpus)?;
+        create_pmu_node(&mut fdt, num_vcpus)?;
     }
     create_serial_nodes(&mut fdt, serial_devices)?;
     create_psci_node(&mut fdt, &psci_version)?;
-    create_pci_nodes(&mut fdt, pci_irqs, pci_cfg, pci_ranges, dma_pool_phandle)?;
+    create_pci_nodes(
+        &mut fdt,
+        pci_irqs,
+        pci_cfg,
+        pci_ranges,
+        dma_pool_phandle,
+        has_vgic_its.then_some(PHANDLE_GIC_ITS),
+    )?;
     create_rtc_node(&mut fdt)?;
     if let Some((bat_mmio_base, bat_irq)) = bat_mmio_base_and_irq {
         create_battery_node(&mut fdt, bat_mmio_base, bat_irq)?;
     }
-    create_vmwdt_node(&mut fdt, vmwdt_cfg, num_cpus)?;
+    create_vmwdt_node(&mut fdt, vmwdt_cfg, num_vcpus)?;
     create_kvm_cpufreq_node(&mut fdt)?;
     vm_generator(&mut fdt, &phandles)?;
-    if !cpu_frequencies.is_empty() {
+    if vcpu_properties.values().any(|p| !p.frequencies.is_empty()) {
         if virt_cpufreq_v2 {
-            create_virt_cpufreq_v2_node(&mut fdt, num_cpus as u64)?;
+            create_virt_cpufreq_v2_node(&mut fdt, num_vcpus as u64)?;
         } else {
-            create_virt_cpufreq_node(&mut fdt, num_cpus as u64)?;
+            create_virt_cpufreq_node(&mut fdt, num_vcpus as u64)?;
         }
     }
 
     let pviommu_ids = get_pkvm_pviommu_ids(&platform_dev_resources)?;
 
-    let cache_offset = phandles_key_cache.len();
+    let cache_offset_pviommu = phandles_key_cache.len();
     // Hack to extend the lifetime of the Strings as keys of phandles (i.e. &str).
     phandles_key_cache.extend(pviommu_ids.iter().map(|id| format!("pviommu{id}")));
-    let pviommu_phandle_keys = &phandles_key_cache[cache_offset..];
+
+    let cache_offset_pdomains = phandles_key_cache.len();
+    let power_domain_count = platform_dev_resources
+        .iter()
+        .filter(|&d| d.requires_power_domain)
+        .count();
+    phandles_key_cache.extend((0..power_domain_count).map(|i| format!("dev_pd{i}")));
+
+    let pviommu_phandle_keys = &phandles_key_cache[cache_offset_pviommu..cache_offset_pdomains];
+    let pdomains_phandle_keys = &phandles_key_cache[cache_offset_pdomains..];
 
     for (index, (id, key)) in pviommu_ids.iter().zip(pviommu_phandle_keys).enumerate() {
         let phandle = create_pkvm_pviommu_node(&mut fdt, index, *id)?;
         phandles.insert(key, phandle);
     }
 
+    for (index, key) in pdomains_phandle_keys.iter().enumerate() {
+        let phandle = create_pkvm_power_domain_node(&mut fdt, index)?;
+        phandles.insert(key, phandle);
+    }
+
     // Done writing base FDT, now apply DT overlays
     apply_device_tree_overlays(
         &mut fdt,
-        device_tree_overlays,
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        platform_dev_resources,
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        &device_tree_overlays,
+        &platform_dev_resources,
         &phandles,
     )?;
 

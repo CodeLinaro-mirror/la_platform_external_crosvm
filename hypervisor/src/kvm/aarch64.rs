@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::convert::TryFrom;
 use std::mem::offset_of;
+use std::sync::Arc;
 
 use aarch64_sys_reg::AArch64SysRegId;
 use anyhow::Context;
@@ -21,16 +22,17 @@ use base::warn;
 use base::Error;
 use base::Result;
 use cros_fdt::Fdt;
-use data_model::vec_with_array_field;
 use kvm_sys::*;
 use libc::EINVAL;
-use libc::ENOMEM;
+use libc::ENOBUFS;
+use libc::ENOENT;
 use libc::ENOTSUP;
 use libc::ENXIO;
 use serde::Deserialize;
 use serde::Serialize;
 use snapshot::AnySnapshot;
 use vm_memory::GuestAddress;
+use zerocopy::FromZeros;
 
 use super::Config;
 use super::Kvm;
@@ -39,6 +41,7 @@ use super::KvmVcpu;
 use super::KvmVm;
 use crate::ClockState;
 use crate::DeviceKind;
+use crate::HypercallAbi;
 use crate::Hypervisor;
 use crate::IrqSourceChip;
 use crate::ProtectionType;
@@ -91,20 +94,14 @@ impl Kvm {
 impl KvmVm {
     /// Does platform specific initialization for the KvmVm.
     pub fn init_arch(&self, cfg: &Config) -> Result<()> {
-        #[cfg(target_arch = "aarch64")]
         if cfg.mte {
             // SAFETY:
             // Safe because it does not take pointer arguments.
             unsafe { self.enable_raw_capability(KvmCap::ArmMte, 0, &[0, 0, 0, 0])? }
         }
-        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        #[cfg(target_os = "android")]
         if cfg.ffa {
             self.set_enable_ffa(true)?;
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            // Suppress warning.
-            let _ = cfg;
         }
 
         Ok(())
@@ -130,7 +127,35 @@ impl KvmVm {
                 fd: 0,
                 flags: 0,
             }),
+            DeviceKind::ArmVgicIts => Some(kvm_create_device {
+                type_: kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_ITS,
+                fd: 0,
+                flags: 0,
+            }),
             _ => None,
+        }
+    }
+
+    pub(super) fn enable_smccc_forwarding(&self, base: u32, nr_functions: u32) -> Result<()> {
+        let smccc_filter = kvm_smccc_filter {
+            base,
+            nr_functions,
+            action: kvm_smccc_filter_action_KVM_SMCCC_FILTER_FWD_TO_USER as u8,
+            pad: [0; 15],
+        };
+        let dev_attr = kvm_device_attr {
+            group: KVM_ARM_VM_SMCCC_CTRL,
+            attr: KVM_ARM_VM_SMCCC_FILTER as u64,
+            addr: &smccc_filter as *const _ as u64,
+            flags: 0,
+        };
+
+        // SAFETY:
+        // Safe because we know that our file is a VM fd, we know the kernel will only read the
+        // correct amount of memory from our pointer, and we verify the return result.
+        match unsafe { ioctl_with_ref(self, KVM_SET_DEVICE_ATTR, &dev_attr) } {
+            0 => Ok(()),
+            _ => errno_result(),
         }
     }
 
@@ -205,26 +230,22 @@ impl VmAArch64 for KvmVm {
         &self.kvm
     }
 
-    fn load_protected_vm_firmware(
-        &mut self,
-        fw_addr: GuestAddress,
-        fw_max_size: u64,
-    ) -> Result<()> {
+    fn load_protected_vm_firmware(&self, fw_addr: GuestAddress, fw_max_size: u64) -> Result<()> {
         let info = self.get_protected_vm_info()?;
         if info.firmware_size == 0 {
-            Err(Error::new(EINVAL))
+            Err(Error::new(ENOENT))
         } else {
             if info.firmware_size > fw_max_size {
-                return Err(Error::new(ENOMEM));
+                return Err(Error::new(ENOBUFS));
             }
             self.set_protected_vm_firmware_ipa(fw_addr)
         }
     }
 
-    fn create_vcpu(&self, id: usize) -> Result<Box<dyn VcpuAArch64>> {
+    fn create_vcpu(&self, id: usize) -> Result<Arc<dyn VcpuAArch64>> {
         // create_vcpu is declared separately in VmAArch64 and VmX86, so it can return VcpuAArch64
         // or VcpuX86.  But both use the same implementation in KvmVm::create_kvm_vcpu.
-        Ok(Box::new(self.create_kvm_vcpu(id)?))
+        Ok(Arc::new(self.create_kvm_vcpu(id)?))
     }
 
     fn create_fdt(&self, _fdt: &mut Fdt, _phandles: &BTreeMap<&str, u32>) -> cros_fdt::Result<()> {
@@ -361,6 +382,33 @@ impl KvmVcpu {
         }
     }
 
+    pub(super) fn handle_smccc_call(
+        &self,
+        handle_fn: &mut dyn FnMut(&mut HypercallAbi) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        const SMCCC_NOT_SUPPORTED: usize = u64::MAX as usize;
+        // SMCCC defines FID as the value in W0 with most significant bits ignored.
+        let function_id = (self.get_one_reg(VcpuRegAArch64::X(0))? as u32)
+            .try_into()
+            .unwrap();
+        let args = &[
+            self.get_one_reg(VcpuRegAArch64::X(1))?.try_into().unwrap(),
+            self.get_one_reg(VcpuRegAArch64::X(2))?.try_into().unwrap(),
+            self.get_one_reg(VcpuRegAArch64::X(3))?.try_into().unwrap(),
+        ];
+        let default_res = &[SMCCC_NOT_SUPPORTED, 0, 0, 0];
+
+        let mut smccc_abi = HypercallAbi::new(function_id, args, default_res);
+
+        let err_or_ok = handle_fn(&mut smccc_abi);
+
+        for (i, value) in smccc_abi.get_results().iter().enumerate() {
+            self.set_one_reg(VcpuRegAArch64::X(i as _), (*value).try_into().unwrap())?;
+        }
+
+        err_or_ok
+    }
+
     #[inline]
     pub(crate) fn handle_vm_exit_arch(&self, _run: &mut kvm_run) -> Option<VcpuExit> {
         // No aarch64-specific exits (for now)
@@ -368,25 +416,21 @@ impl KvmVcpu {
     }
 
     fn get_reg_list(&self) -> Result<Vec<u64>> {
-        let mut kvm_reg_list = vec_with_array_field::<kvm_reg_list, u64>(AARCH64_MAX_REG_COUNT);
-        kvm_reg_list[0].n = AARCH64_MAX_REG_COUNT as u64;
+        let mut kvm_reg_list = kvm_reg_list::<[u64; AARCH64_MAX_REG_COUNT]>::new_zeroed();
+        kvm_reg_list.n = AARCH64_MAX_REG_COUNT as u64;
         let ret =
             // SAFETY:
             // We trust the kernel not to read/write past the end of kvm_reg_list struct.
-            unsafe { ioctl_with_mut_ref(self, KVM_GET_REG_LIST, &mut kvm_reg_list[0]) };
+            unsafe { ioctl_with_mut_ref(self, KVM_GET_REG_LIST, &mut kvm_reg_list) };
         if ret < 0 {
             return errno_result();
         }
-        let n = kvm_reg_list[0].n;
+        let n = kvm_reg_list.n;
         assert!(
             n <= AARCH64_MAX_REG_COUNT as u64,
             "Get reg list returned more registers than possible"
         );
-        // SAFETY:
-        // Mapping the unsized array to a slice is unsafe because the length isn't known.
-        // Providing the length used to create the struct guarantees the entire slice is valid.
-        let reg_list: &[u64] = unsafe { kvm_reg_list[0].reg.as_slice(n as usize) };
-        Ok(reg_list.to_vec())
+        Ok(kvm_reg_list.reg[..n as usize].to_vec())
     }
 
     fn get_features_bitmap(&self, features: &[VcpuFeature]) -> Result<u32> {
@@ -496,7 +540,7 @@ impl KvmVcpuRegister {
             KVM_REG_SIZE_U1024 => 128,
             KVM_REG_SIZE_U2048 => 256,
             // `From<KvmVcpuRegister> for u64` should always include a valid size.
-            _ => panic!("invalid size field {}", size_field),
+            _ => panic!("invalid size field {size_field}"),
         }
     }
 }

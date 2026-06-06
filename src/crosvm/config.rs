@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use arch::set_default_serial_parameters;
 use arch::CpuSet;
+use arch::DevicePowerManagerConfig;
 use arch::FdtPosition;
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 use arch::FfaConfig;
@@ -20,7 +21,7 @@ use arch::PciConfig;
 use arch::Pstore;
 #[cfg(target_arch = "x86_64")]
 use arch::SmbiosOptions;
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 use arch::SveConfig;
 use arch::VcpuAffinity;
 use base::debug;
@@ -37,15 +38,15 @@ use devices::virtio::scsi::ScsiOption;
 #[cfg(feature = "audio")]
 use devices::virtio::snd::parameters::Parameters as SndParameters;
 #[cfg(all(windows, feature = "gpu"))]
-use devices::virtio::vhost::user::device::gpu::sys::windows::GpuBackendConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::GpuBackendConfig;
 #[cfg(all(windows, feature = "gpu"))]
-use devices::virtio::vhost::user::device::gpu::sys::windows::GpuVmmConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::GpuVmmConfig;
 #[cfg(all(windows, feature = "gpu"))]
-use devices::virtio::vhost::user::device::gpu::sys::windows::InputEventSplitConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::InputEventSplitConfig;
 #[cfg(all(windows, feature = "gpu"))]
-use devices::virtio::vhost::user::device::gpu::sys::windows::WindowProcedureThreadSplitConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::WindowProcedureThreadSplitConfig;
 #[cfg(all(windows, feature = "audio"))]
-use devices::virtio::vhost::user::device::snd::sys::windows::SndSplitConfig;
+use devices::virtio::vhost_user_backend::snd::sys::windows::SndSplitConfig;
 use devices::virtio::vsock::VsockConfig;
 use devices::virtio::DeviceType;
 #[cfg(feature = "net")]
@@ -79,7 +80,7 @@ cfg_if::cfg_if! {
         #[cfg(feature = "gpu")]
         use crate::crosvm::sys::GpuRenderServerParameters;
 
-        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        #[cfg(target_arch = "aarch64")]
         static VHOST_SCMI_PATH: &str = "/dev/vhost-scmi";
     } else if #[cfg(windows)] {
         use base::{Event, Tube};
@@ -98,19 +99,33 @@ pub enum Executable {
     Bios(PathBuf),
     /// A elf linux kernel, loaded and executed by crosvm.
     Kernel(PathBuf),
-    /// Path to a plugin executable that is forked by crosvm.
-    Plugin(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, FromKeyValues)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub enum IrqChipKind {
     /// All interrupt controllers are emulated in the kernel.
-    Kernel,
+    #[serde(rename_all = "kebab-case")]
+    Kernel {
+        /// Whether to setup a virtual ITS controller (for MSI interrupt support) if the hypervisor
+        /// supports it. Will eventually be enabled by default.
+        #[cfg(target_arch = "aarch64")]
+        #[serde(default)]
+        allow_vgic_its: bool,
+    },
     /// APIC is emulated in the kernel.  All other interrupt controllers are in userspace.
     Split,
     /// All interrupt controllers are emulated in userspace.
     Userspace,
+}
+
+impl Default for IrqChipKind {
+    fn default() -> Self {
+        IrqChipKind::Kernel {
+            #[cfg(target_arch = "aarch64")]
+            allow_vgic_its: false,
+        }
+    }
 }
 
 /// The core types in hybrid architecture.
@@ -143,7 +158,7 @@ pub struct CpuOptions {
     #[serde(default)]
     pub freq_domains: Vec<CpuSet>,
     /// Scalable Vector Extension.
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     pub sve: Option<SveConfig>,
 }
 
@@ -153,9 +168,12 @@ pub struct CpuOptions {
 pub struct DtboOption {
     /// Overlay file to apply to the base device tree.
     pub path: PathBuf,
+    /// Labels of nodes to include in the final device tree.
+    #[serde(default)]
+    pub select_symbols: Option<Vec<String>>,
     /// Whether to only apply device tree nodes which belong to a VFIO device.
-    #[serde(rename = "filter", default)]
-    pub filter_devs: bool,
+    #[serde(default)]
+    pub filter: bool,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, FromKeyValues, PartialEq, Eq)]
@@ -338,7 +356,7 @@ fn parse_hex_or_decimal(maybe_hex_string: &str) -> Result<u64, String> {
     } else {
         u64::from_str(maybe_hex_string)
     }
-    .map_err(|e| format!("invalid numeric value {}: {}", maybe_hex_string, e))
+    .map_err(|e| format!("invalid numeric value {maybe_hex_string}: {e}"))
 }
 
 pub fn parse_mmio_address_range(s: &str) -> Result<Vec<AddressRange>, String> {
@@ -401,7 +419,7 @@ pub fn parse_serial_options(s: &str) -> Result<SerialParameters, String> {
 pub fn parse_bus_id_addr(v: &str) -> Result<(u8, u8, u16, u16), String> {
     debug!("parse_bus_id_addr: {}", v);
     let mut ids = v.split(':');
-    let errorre = move |item| move |e| format!("{}: {}", item, e);
+    let errorre = move |item| move |e| format!("{item}: {e}");
     match (ids.next(), ids.next(), ids.next(), ids.next()) {
         (Some(bus_id), Some(addr), Some(vid), Some(pid)) => {
             let bus_id = bus_id.parse::<u8>().map_err(errorre("bus_id"))?;
@@ -449,7 +467,7 @@ pub fn parse_cpu_btreemap_u32(s: &str) -> Result<BTreeMap<usize, u32>, String> {
 }
 
 #[cfg(all(
-    any(target_arch = "arm", target_arch = "aarch64"),
+    target_arch = "aarch64",
     any(target_os = "android", target_os = "linux")
 ))]
 pub fn parse_cpu_frequencies(s: &str) -> Result<BTreeMap<usize, Vec<u32>>, String> {
@@ -514,10 +532,6 @@ pub fn parse_cpu_affinity(s: &str) -> Result<VcpuAffinity, String> {
     }
 }
 
-pub fn executable_is_plugin(executable: &Option<Executable>) -> bool {
-    matches!(executable, Some(Executable::Plugin(_)))
-}
-
 pub fn parse_pflash_parameters(s: &str) -> Result<PflashParameters, String> {
     let pflash_parameters: PflashParameters = from_key_values(s)?;
 
@@ -561,8 +575,6 @@ mod serde_serial_params {
 #[derive(Serialize, Deserialize)]
 #[remain::sorted]
 pub struct Config {
-    #[cfg(all(target_arch = "x86_64", unix))]
-    pub ac_adapter: bool,
     pub acpi_tables: Vec<PathBuf>,
     #[cfg(feature = "android_display")]
     pub android_display_service: Option<String>,
@@ -601,12 +613,12 @@ pub struct Config {
     pub cpu_clusters: Vec<CpuSet>,
     pub cpu_freq_domains: Vec<CpuSet>,
     #[cfg(all(
-        any(target_arch = "arm", target_arch = "aarch64"),
+        target_arch = "aarch64",
         any(target_os = "android", target_os = "linux")
     ))]
     pub cpu_frequencies_khz: BTreeMap<usize, Vec<u32>>, // CPU index -> frequencies
     #[cfg(all(
-        any(target_arch = "arm", target_arch = "aarch64"),
+        target_arch = "aarch64",
         any(target_os = "android", target_os = "linux")
     ))]
     pub cpu_ipc_ratio: BTreeMap<usize, u32>, // CPU index -> IPC Ratio
@@ -615,6 +627,7 @@ pub struct Config {
     #[cfg(feature = "crash-report")]
     pub crash_report_uuid: Option<String>,
     pub delay_rt: bool,
+    pub dev_pm: Option<DevicePowerManagerConfig>,
     pub device_tree_overlay: Vec<DtboOption>,
     pub disable_virtio_intx: bool,
     pub disks: Vec<DiskOption>,
@@ -635,6 +648,7 @@ pub struct Config {
     pub file_backed_mappings_mmio: Vec<FileBackedMappingParameters>,
     pub file_backed_mappings_ram: Vec<FileBackedMappingParameters>,
     pub force_calibrated_tsc_leaf: bool,
+    pub force_disable_readonly_mem: bool,
     pub force_s2idle: bool,
     pub fw_cfg_parameters: Vec<FwCfgParameters>,
     #[cfg(feature = "gdb")]
@@ -668,8 +682,6 @@ pub struct Config {
     pub kernel_log_file: Option<String>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     pub lock_guest_memory: bool,
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    pub lock_guest_memory_dontneed: bool,
     #[cfg(windows)]
     pub log_file: Option<String>,
     #[cfg(windows)]
@@ -696,11 +708,6 @@ pub struct Config {
     pub pci_hotplug_slots: Option<u8>,
     pub per_vm_core_scheduling: bool,
     pub pflash_parameters: Option<PflashParameters>,
-    #[cfg(feature = "plugin")]
-    pub plugin_gid_maps: Vec<crate::crosvm::plugin::GidMap>,
-    #[cfg(feature = "plugin")]
-    pub plugin_mounts: Vec<crate::crosvm::plugin::BindMount>,
-    pub plugin_root: Option<PathBuf>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     pub pmem_ext2: Vec<crate::crosvm::sys::config::PmemExt2Option>,
     pub pmems: Vec<PmemOption>,
@@ -737,6 +744,7 @@ pub struct Config {
     pub slirp_capture_file: Option<String>,
     #[cfg(target_arch = "x86_64")]
     pub smbios: SmbiosOptions,
+    pub smccc_trng: bool,
     #[cfg(all(windows, feature = "audio"))]
     pub snd_split_configs: Vec<SndSplitConfig>,
     pub socket_path: Option<PathBuf>,
@@ -744,7 +752,7 @@ pub struct Config {
     pub sound: Option<PathBuf>,
     pub stub_pci_devices: Vec<StubPciParameters>,
     pub suspended: bool,
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     pub sve: Option<SveConfig>,
     pub swap_dir: Option<PathBuf>,
     pub swiotlb: Option<u64>,
@@ -766,10 +774,12 @@ pub struct Config {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     pub vfio_isolate_hotplug: bool,
     #[cfg(any(target_os = "android", target_os = "linux"))]
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    pub vfio_platform_pm: bool,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(target_arch = "aarch64")]
     pub vhost_scmi: bool,
     #[cfg(any(target_os = "android", target_os = "linux"))]
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     pub vhost_scmi_device: PathBuf,
     pub vhost_user: Vec<VhostUserFrontendOption>,
     pub vhost_user_connect_timeout_ms: Option<u64>,
@@ -778,7 +788,7 @@ pub struct Config {
     #[cfg(feature = "video-encoder")]
     pub video_enc: Vec<VideoDeviceConfig>,
     #[cfg(all(
-        any(target_arch = "arm", target_arch = "aarch64"),
+        target_arch = "aarch64",
         any(target_os = "android", target_os = "linux")
     ))]
     pub virt_cpufreq: bool,
@@ -799,8 +809,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Config {
         Config {
-            #[cfg(all(target_arch = "x86_64", unix))]
-            ac_adapter: false,
             acpi_tables: Vec::new(),
             #[cfg(feature = "android_display")]
             android_display_service: None,
@@ -840,18 +848,19 @@ impl Default for Config {
             cpu_capacity: BTreeMap::new(),
             cpu_clusters: Vec::new(),
             #[cfg(all(
-                any(target_arch = "arm", target_arch = "aarch64"),
+                target_arch = "aarch64",
                 any(target_os = "android", target_os = "linux")
             ))]
             cpu_frequencies_khz: BTreeMap::new(),
             cpu_freq_domains: Vec::new(),
             #[cfg(all(
-                any(target_arch = "arm", target_arch = "aarch64"),
+                target_arch = "aarch64",
                 any(target_os = "android", target_os = "linux")
             ))]
             cpu_ipc_ratio: BTreeMap::new(),
             delay_rt: false,
             device_tree_overlay: Vec::new(),
+            dev_pm: None,
             disks: Vec::new(),
             disable_virtio_intx: false,
             display_input_height: None,
@@ -871,6 +880,7 @@ impl Default for Config {
             file_backed_mappings_mmio: Vec::new(),
             file_backed_mappings_ram: Vec::new(),
             force_calibrated_tsc_leaf: false,
+            force_disable_readonly_mem: false,
             force_s2idle: false,
             fw_cfg_parameters: Vec::new(),
             #[cfg(feature = "gdb")]
@@ -912,8 +922,6 @@ impl Default for Config {
             kernel_log_file: None,
             #[cfg(any(target_os = "android", target_os = "linux"))]
             lock_guest_memory: false,
-            #[cfg(any(target_os = "android", target_os = "linux"))]
-            lock_guest_memory_dontneed: false,
             #[cfg(windows)]
             log_file: None,
             #[cfg(windows)]
@@ -942,11 +950,6 @@ impl Default for Config {
             pci_hotplug_slots: None,
             per_vm_core_scheduling: false,
             pflash_parameters: None,
-            #[cfg(feature = "plugin")]
-            plugin_gid_maps: Vec::new(),
-            #[cfg(feature = "plugin")]
-            plugin_mounts: Vec::new(),
-            plugin_root: None,
             #[cfg(any(target_os = "android", target_os = "linux"))]
             pmem_ext2: Vec::new(),
             pmems: Vec::new(),
@@ -976,6 +979,7 @@ impl Default for Config {
             slirp_capture_file: None,
             #[cfg(target_arch = "x86_64")]
             smbios: SmbiosOptions::default(),
+            smccc_trng: false,
             #[cfg(all(windows, feature = "audio"))]
             snd_split_configs: Vec::new(),
             socket_path: None,
@@ -983,7 +987,7 @@ impl Default for Config {
             sound: None,
             stub_pci_devices: Vec::new(),
             suspended: false,
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            #[cfg(target_arch = "aarch64")]
             sve: None,
             swap_dir: None,
             swiotlb: None,
@@ -1002,10 +1006,12 @@ impl Default for Config {
             #[cfg(any(target_os = "android", target_os = "linux"))]
             vfio_isolate_hotplug: false,
             #[cfg(any(target_os = "android", target_os = "linux"))]
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            vfio_platform_pm: false,
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            #[cfg(target_arch = "aarch64")]
             vhost_scmi: false,
             #[cfg(any(target_os = "android", target_os = "linux"))]
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            #[cfg(target_arch = "aarch64")]
             vhost_scmi_device: PathBuf::from(VHOST_SCMI_PATH),
             vhost_user: Vec::new(),
             vhost_user_connect_timeout_ms: None,
@@ -1015,7 +1021,7 @@ impl Default for Config {
             #[cfg(feature = "video-encoder")]
             video_enc: Vec::new(),
             #[cfg(all(
-                any(target_arch = "arm", target_arch = "aarch64"),
+                target_arch = "aarch64",
                 any(target_os = "android", target_os = "linux")
             ))]
             virt_cpufreq: false,
@@ -1041,10 +1047,6 @@ pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
         return Err("Executable is not specified".to_string());
     }
 
-    if cfg.plugin_root.is_some() && !executable_is_plugin(&cfg.executable_path) {
-        return Err("`plugin-root` requires `plugin`".to_string());
-    }
-
     #[cfg(feature = "gpu")]
     {
         crate::crosvm::gpu_config::validate_gpu_config(cfg)?;
@@ -1064,13 +1066,12 @@ pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
         }
 
         let pcpu_count =
-            base::number_of_logical_cores().expect("Could not read number of logical cores");
+            base::number_of_online_cores().expect("Could not read number of online cores");
         if let Some(vcpu_count) = cfg.vcpu_count {
             if pcpu_count != vcpu_count {
                 return Err(format!(
-                    "`host-cpu-topology` requires the count of vCPUs({}) to equal the \
-                            count of CPUs({}) on host.",
-                    vcpu_count, pcpu_count
+                    "`host-cpu-topology` requires the count of vCPUs({vcpu_count}) to equal the \
+                            count of online CPUs({pcpu_count}) on host."
                 ));
             }
         } else {
@@ -1079,10 +1080,11 @@ pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
 
         match &cfg.vcpu_affinity {
             None => {
-                let mut affinity_map = BTreeMap::new();
-                for cpu_id in 0..cfg.vcpu_count.unwrap() {
-                    affinity_map.insert(cpu_id, CpuSet::new([cpu_id]));
-                }
+                let vcpu_count = cfg.vcpu_count.unwrap();
+                let max_cores = base::number_of_logical_cores()
+                    .expect("Could not read number of logical cores");
+                let affinity_map =
+                    default_vcpu_affinity_map(vcpu_count, max_cores, base::is_cpu_online);
                 cfg.vcpu_affinity = Some(VcpuAffinity::PerVcpu(affinity_map));
             }
             _ => {
@@ -1114,7 +1116,7 @@ pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
     }
 
     #[cfg(all(
-        any(target_arch = "arm", target_arch = "aarch64"),
+        target_arch = "aarch64",
         any(target_os = "android", target_os = "linux")
     ))]
     if !cfg.cpu_frequencies_khz.is_empty() {
@@ -1131,7 +1133,7 @@ pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
     }
 
     #[cfg(all(
-        any(target_arch = "arm", target_arch = "aarch64"),
+        target_arch = "aarch64",
         any(target_os = "android", target_os = "linux")
     ))]
     if cfg.virt_cpufreq {
@@ -1147,7 +1149,7 @@ pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
             return Err("`core-types` cannot be set with `host-cpu-topology`.".to_string());
         }
         check_host_hybrid_support(&CpuIdCall::new(__cpuid_count, __cpuid))
-            .map_err(|e| format!("the cpu doesn't support `core-types`: {}", e))?;
+            .map_err(|e| format!("the cpu doesn't support `core-types`: {e}"))?;
         if cfg.vcpu_hybrid_type.len() != cfg.vcpu_count.unwrap_or(1) {
             return Err("`core-types` must be set for all virtual CPUs".to_string());
         }
@@ -1212,19 +1214,6 @@ pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
         }
     }
 
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    if cfg.lock_guest_memory && cfg.jail_config.is_none() {
-        return Err("'lock-guest-memory' and 'disable-sandbox' are mutually exclusive".to_string());
-    }
-
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    if cfg.lock_guest_memory && cfg.lock_guest_memory_dontneed {
-        return Err(
-            "'lock-guest-memory' and 'lock-guest-memory-dontneed' are mutually exclusive"
-                .to_string(),
-        );
-    }
-
     // TODO(b/253386409): Vmm-swap only support sandboxed devices until vmm-swap use
     // `devices::Suspendable` to suspend devices.
     #[cfg(feature = "swap")]
@@ -1253,6 +1242,26 @@ pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
 
     // Validate platform specific things
     super::sys::config::validate_config(cfg)
+}
+
+fn default_vcpu_affinity_map(
+    vcpu_count: usize,
+    max_cores: usize,
+    is_cpu_online: impl Fn(usize) -> bool,
+) -> BTreeMap<usize, CpuSet> {
+    let mut affinity_map = BTreeMap::new();
+    let mut vcpu_id = 0;
+    for cpu_id in 0..max_cores {
+        if is_cpu_online(cpu_id) {
+            affinity_map.insert(vcpu_id, CpuSet::new([cpu_id]));
+            vcpu_id += 1;
+        }
+        if vcpu_id >= vcpu_count {
+            // Exit early if we've allocated all the vcpu's.
+            break;
+        }
+    }
+    affinity_map
 }
 
 fn validate_file_backed_mapping(mapping: &mut FileBackedMappingParameters) -> Result<(), String> {
@@ -1663,7 +1672,33 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(cfg.irq_chip, Some(IrqChipKind::Kernel));
+        assert_eq!(
+            cfg.irq_chip,
+            Some(IrqChipKind::Kernel {
+                #[cfg(target_arch = "aarch64")]
+                allow_vgic_its: false
+            })
+        );
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn parse_irqchip_kernel_with_its() {
+        let cfg = TryInto::<Config>::try_into(
+            crate::crosvm::cmdline::RunCommand::from_args(
+                &[],
+                &["--irqchip", "kernel[allow-vgic-its]", "/dev/null"],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            cfg.irq_chip,
+            Some(IrqChipKind::Kernel {
+                allow_vgic_its: true
+            })
+        );
     }
 
     #[test]
@@ -1834,7 +1869,7 @@ mod tests {
             .zip(["/path/to/dtbo1", "/path/to/dtbo2"])
         {
             assert_eq!(opt.path, PathBuf::from(p));
-            assert!(!opt.filter_devs);
+            assert!(opt.select_symbols.is_none());
         }
     }
 
@@ -1845,11 +1880,11 @@ mod tests {
             &[],
             &[
                 "--vfio",
-                "/path/to/dev,dt-symbol=mydev",
+                "/path/to/dev",
                 "--device-tree-overlay",
-                "/path/to/dtbo1,filter",
+                "/path/to/dtbo1,select-symbols=[mydev]",
                 "--device-tree-overlay",
-                "/path/to/dtbo2,filter",
+                "/path/to/dtbo2,select-symbols=[mydev]",
                 "/dev/null",
             ],
         )
@@ -1864,17 +1899,57 @@ mod tests {
             .zip(["/path/to/dtbo1", "/path/to/dtbo2"])
         {
             assert_eq!(opt.path, PathBuf::from(p));
-            assert!(opt.filter_devs);
+            assert_eq!(opt.select_symbols, Some(vec!["mydev".to_string()]));
         }
+    }
 
-        assert!(TryInto::<Config>::try_into(
-            crate::crosvm::cmdline::RunCommand::from_args(
-                &[],
-                &["--device-tree-overlay", "/path/to/dtbo,filter", "/dev/null"],
-            )
-            .unwrap(),
+    #[test]
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    fn parse_dtbo_legacy_filter() {
+        let cfg: Config = crate::crosvm::cmdline::RunCommand::from_args(
+            &[],
+            &[
+                "--vfio",
+                "/path/to/dev,dt-symbol=mydev",
+                "--device-tree-overlay",
+                "/path/to/dtbo1,filter",
+                "/dev/null",
+            ],
         )
-        .is_err());
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+        assert_eq!(cfg.device_tree_overlay.len(), 1);
+        let opt = cfg.device_tree_overlay.first().unwrap();
+        assert_eq!(opt.path, PathBuf::from("/path/to/dtbo1"));
+        assert_eq!(opt.select_symbols, Some(vec!["mydev".to_string()]));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    fn parse_dtbo_filter_and_select_symbols() {
+        let cfg: Config = crate::crosvm::cmdline::RunCommand::from_args(
+            &[],
+            &[
+                "--vfio",
+                "/path/to/dev,dt-symbol=mydev",
+                "--device-tree-overlay",
+                "/path/to/dtbo1,filter,select-symbols=[otherdev]",
+                "/dev/null",
+            ],
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+        assert_eq!(cfg.device_tree_overlay.len(), 1);
+        let opt = cfg.device_tree_overlay.first().unwrap();
+        assert_eq!(opt.path, PathBuf::from("/path/to/dtbo1"));
+        assert_eq!(
+            opt.select_symbols,
+            Some(vec!["otherdev".to_string(), "mydev".to_string()])
+        );
     }
 
     #[test]
@@ -1915,7 +1990,7 @@ mod tests {
     #[test]
     fn parse_vhost_user_option_all_device_types() {
         fn test_device_type(type_string: &str, type_: DeviceType) {
-            let vhost_user_arg = format!("{},socket=sock", type_string);
+            let vhost_user_arg = format!("{type_string},socket=sock");
 
             let cfg = TryInto::<Config>::try_into(
                 crate::crosvm::cmdline::RunCommand::from_args(
@@ -2238,7 +2313,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn parse_pci_cam() {
         assert_eq!(
@@ -2368,5 +2443,23 @@ mod tests {
         assert!(validate_pmem(&pmem)
             .unwrap_err()
             .contains("swap-interval parameter can only be set for writable pmem device"));
+    }
+
+    #[test]
+    fn test_default_vcpu_affinity_map() {
+        // Simple 1:1 mapping of vcpu:cpu.
+        let affinity = default_vcpu_affinity_map(4, 4, |_| true);
+        assert_eq!(affinity.len(), 4);
+        assert_eq!(affinity.get(&0), Some(&CpuSet::new([0])));
+        assert_eq!(affinity.get(&1), Some(&CpuSet::new([1])));
+        assert_eq!(affinity.get(&2), Some(&CpuSet::new([2])));
+        assert_eq!(affinity.get(&3), Some(&CpuSet::new([3])));
+
+        // cpu 1 is offline, so skip it when assigning vcpu's.
+        let affinity = default_vcpu_affinity_map(3, 4, |id| id != 1);
+        assert_eq!(affinity.len(), 3);
+        assert_eq!(affinity.get(&0), Some(&CpuSet::new([0])));
+        assert_eq!(affinity.get(&1), Some(&CpuSet::new([2])));
+        assert_eq!(affinity.get(&2), Some(&CpuSet::new([3])));
     }
 }

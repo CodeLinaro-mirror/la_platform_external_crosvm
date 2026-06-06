@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -43,6 +44,7 @@ use virtio_sys::virtio_config::VIRTIO_CONFIG_S_FEATURES_OK;
 use virtio_sys::virtio_config::VIRTIO_CONFIG_S_NEEDS_RESET;
 use virtio_sys::virtio_config::VIRTIO_CONFIG_S_SUSPEND;
 use vm_control::api::VmMemoryClient;
+use vm_control::PciId;
 use vm_control::VmMemoryDestination;
 use vm_control::VmMemoryRegionId;
 use vm_control::VmMemorySource;
@@ -79,7 +81,6 @@ use crate::pci::PciDevice;
 use crate::pci::PciDeviceError;
 use crate::pci::PciDisplaySubclass;
 use crate::pci::PciHeaderType;
-use crate::pci::PciId;
 use crate::pci::PciInputDeviceSubclass;
 use crate::pci::PciInterruptPin;
 use crate::pci::PciMassStorageSubclass;
@@ -739,6 +740,9 @@ impl PciDevice for VirtioPciDevice {
             } else {
                 self.pci_address = resources.allocate_pci(0, self.debug_label());
             }
+            self.msix_config
+                .lock()
+                .set_pci_address(self.pci_address.unwrap());
         }
         self.pci_address.ok_or(PciDeviceError::PciAllocationFailed)
     }
@@ -782,7 +786,7 @@ impl PciDevice for VirtioPciDevice {
                     .allocate_mmio(
                         size,
                         alloc,
-                        format!("virtio-{}-cap_bar", device_type),
+                        format!("virtio-{device_type}-cap_bar"),
                         alloc_option,
                     )
                     .map_err(|e| PciDeviceError::IoAllocationFailed(size, e))
@@ -802,7 +806,7 @@ impl PciDevice for VirtioPciDevice {
                     .allocate_mmio(
                         size,
                         alloc,
-                        format!("virtio-{}-custom_bar", device_type),
+                        format!("virtio-{device_type}-custom_bar"),
                         alloc_option,
                     )
                     .map_err(|e| PciDeviceError::IoAllocationFailed(size, e))
@@ -847,9 +851,9 @@ impl PciDevice for VirtioPciDevice {
 
     fn write_config_register(&mut self, reg_idx: usize, offset: u64, data: &[u8]) {
         if let Some(res) = self.config_regs.write_reg(reg_idx, offset, data) {
-            if let Some(msix_behavior) = res.downcast_ref::<MsixStatus>() {
+            if let Some(msix_behavior) = <dyn Any>::downcast_ref::<MsixStatus>(&*res) {
                 self.device.control_notify(*msix_behavior);
-            } else if let Some(status) = res.downcast_ref::<PmStatusChange>() {
+            } else if let Some(status) = <dyn Any>::downcast_ref::<PmStatusChange>(&*res) {
                 self.handle_pm_status_change(status);
             }
         }
@@ -1159,6 +1163,9 @@ impl HotPluggable for VirtioPciDevice {
     /// Sets PciAddress to pci_addr
     fn set_pci_address(&mut self, pci_addr: PciAddress) -> std::result::Result<(), PciDeviceError> {
         self.pci_address = Some(pci_addr);
+        self.msix_config
+            .lock()
+            .set_pci_address(self.pci_address.unwrap());
         Ok(())
     }
 

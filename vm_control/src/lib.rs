@@ -11,9 +11,14 @@
 //! if the request type expects one.
 
 pub mod api;
+
+mod device_id;
+pub use device_id::DeviceId;
+pub use device_id::PciId;
+pub use device_id::PlatformDeviceId;
+
 #[cfg(feature = "gdb")]
 pub mod gdb;
-#[cfg(feature = "gpu")]
 pub mod gpu;
 
 use base::debug;
@@ -89,13 +94,11 @@ use protos::registered_events;
 use remain::sorted;
 use resources::Alloc;
 use resources::SystemAllocator;
-use rutabaga_gfx::DeviceId;
-use rutabaga_gfx::HandleType;
 use rutabaga_gfx::RutabagaDescriptor;
 use rutabaga_gfx::RutabagaFromRawDescriptor;
 use rutabaga_gfx::RutabagaGralloc;
-use rutabaga_gfx::RutabagaHandle;
 use rutabaga_gfx::RutabagaMappedRegion;
+use rutabaga_gfx::RutabagaMesaHandle;
 use rutabaga_gfx::VulkanInfo;
 use serde::de::Error;
 use serde::Deserialize;
@@ -128,9 +131,7 @@ pub use crate::gdb::VcpuDebug;
 pub use crate::gdb::VcpuDebugStatus;
 #[cfg(feature = "gdb")]
 pub use crate::gdb::VcpuDebugStatusMessage;
-#[cfg(feature = "gpu")]
 use crate::gpu::GpuControlCommand;
-#[cfg(feature = "gpu")]
 use crate::gpu::GpuControlResult;
 
 /// Control the state of a particular VM CPU.
@@ -187,11 +188,6 @@ impl Display for VmRunMode {
     }
 }
 
-// Trait for devices that get notification on specific GPE trigger
-pub trait GpeNotify: Send {
-    fn notify(&mut self) {}
-}
-
 // Trait for devices that get notification on specific PCI PME
 pub trait PmeNotify: Send {
     fn notify(&mut self, _requester_id: u16) {}
@@ -203,7 +199,6 @@ pub trait PmResource {
     fn rtc_evt(&mut self, _clear_evt: Event) {}
     fn gpe_evt(&mut self, _gpe: u32, _clear_evt: Option<Event>) {}
     fn pme_evt(&mut self, _requester_id: u16) {}
-    fn register_gpe_notify_dev(&mut self, _gpe: u32, _notify_dev: Arc<Mutex<dyn GpeNotify>>) {}
     fn register_pme_notify_dev(&mut self, _bus: u8, _notify_dev: Arc<Mutex<dyn PmeNotify>>) {}
 }
 
@@ -225,7 +220,7 @@ impl Display for DiskControlCommand {
         use self::DiskControlCommand::*;
 
         match self {
-            Resize { new_size } => write!(f, "disk_resize {}", new_size),
+            Resize { new_size } => write!(f, "disk_resize {new_size}"),
         }
     }
 }
@@ -291,8 +286,8 @@ impl Display for PciControlResult {
         use self::PciControlResult::*;
 
         match self {
-            AddOk { bus } => write!(f, "add_ok {}", bus),
-            ErrString(e) => write!(f, "error: {}", e),
+            AddOk { bus } => write!(f, "add_ok {bus}"),
+            ErrString(e) => write!(f, "error: {e}"),
             RemoveOk => write!(f, "remove_ok"),
         }
     }
@@ -314,7 +309,7 @@ impl Display for UsbControlResult {
         use self::UsbControlResult::*;
 
         match self {
-            UsbControlResult::Ok { port } => write!(f, "ok {}", port),
+            UsbControlResult::Ok { port } => write!(f, "ok {port}"),
             NoAvailablePort => write!(f, "no_available_port"),
             NoSuchDevice => write!(f, "no_such_device"),
             NoSuchPort => write!(f, "no_such_port"),
@@ -483,14 +478,14 @@ impl VmMemorySource {
                 driver_uuid,
                 size,
             } => {
-                let device_id = DeviceId {
+                let device_id = rutabaga_gfx::DeviceId {
                     device_uuid,
                     driver_uuid,
                 };
                 let mapped_region = gralloc
                     .import_and_map(
-                        RutabagaHandle {
-                            os_handle: HandleType::Descriptor(to_rutabaga_desciptor(descriptor)),
+                        RutabagaMesaHandle {
+                            os_handle: to_rutabaga_desciptor(descriptor),
                             handle_type,
                         },
                         VulkanInfo {
@@ -501,9 +496,8 @@ impl VmMemorySource {
                     )
                     .with_context(|| {
                         format!(
-                            "gralloc failed to import and map, handle type: {}, memory index {}, \
-                             size: {}",
-                            handle_type, memory_idx, size
+                            "gralloc failed to import and map, handle type: {handle_type}, memory index {memory_idx}, \
+                             size: {size}"
                         )
                     })?;
                 let mapped_region: Box<dyn MappedRegion> =
@@ -646,7 +640,7 @@ pub struct VmMemoryRegionState {
 }
 
 fn try_map_to_prepared_region(
-    vm: &mut impl Vm,
+    vm: &dyn Vm,
     region_state: &mut VmMemoryRegionState,
     source: &VmMemorySource,
     dest: &VmMemoryDestination,
@@ -731,7 +725,7 @@ impl VmMemoryRequest {
     pub fn execute(
         self,
         #[cfg(any(target_os = "android", target_os = "linux"))] tube: &Tube,
-        vm: &mut impl Vm,
+        vm: &dyn Vm,
         sys_allocator: &mut SystemAllocator,
         gralloc: &mut RutabagaGralloc,
         iommu_client: Option<&mut VmMemoryRequestIommuClient>,
@@ -1046,14 +1040,14 @@ impl VmMemoryRequest {
             IoEventRaw(request) => {
                 let res = if request.register {
                     vm.register_ioevent(
-                        &request.event,
+                        request.event,
                         IoEventAddress::Mmio(request.addr),
                         request.datamatch,
                     )
                     .context("failed to register IO event")
                 } else {
                     vm.unregister_ioevent(
-                        &request.event,
+                        request.event,
                         IoEventAddress::Mmio(request.addr),
                         request.datamatch,
                     )
@@ -1071,7 +1065,7 @@ impl VmMemoryRequest {
 #[derive(Serialize, Deserialize, Debug, PartialOrd, PartialEq, Eq, Ord, Clone, Copy)]
 /// Identifer for registered memory regions. Globally unique.
 // The current implementation uses guest physical address as the unique identifier.
-pub struct VmMemoryRegionId(GuestAddress);
+pub struct VmMemoryRegionId(pub GuestAddress);
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum VmMemoryResponse {
@@ -1156,7 +1150,7 @@ pub enum VmIrqRequest {
     /// Allocate one gsi, and associate gsi to irqfd with register_irqfd()
     AllocateOneMsi {
         irqfd: Event,
-        device_id: u32,
+        device_id: DeviceId,
         queue_id: usize,
         device_name: String,
     },
@@ -1167,7 +1161,7 @@ pub enum VmIrqRequest {
     AllocateOneMsiAtGsi {
         irqfd: Event,
         gsi: u32,
-        device_id: u32,
+        device_id: DeviceId,
         queue_id: usize,
         device_name: String,
     },
@@ -1176,6 +1170,8 @@ pub enum VmIrqRequest {
         gsi: u32,
         msi_address: u64,
         msi_data: u32,
+        #[cfg(target_arch = "aarch64")]
+        pci_address: resources::PciAddress,
     },
     // unregister_irqfs() and release gsi
     ReleaseOneIrq {
@@ -1188,7 +1184,7 @@ pub enum VmIrqRequest {
 /// VmIrqRequest::execute can't take an `IrqChip` argument, because of a dependency cycle between
 /// devices and vm_control, so it takes a Fn that processes an `IrqSetup`.
 pub enum IrqSetup<'a> {
-    Event(u32, &'a Event, u32, usize, String),
+    Event(u32, &'a Event, DeviceId, usize, String),
     Route(IrqRoute),
     UnRegister(u32, &'a Event),
 }
@@ -1251,12 +1247,16 @@ impl VmIrqRequest {
                 gsi,
                 msi_address,
                 msi_data,
+                #[cfg(target_arch = "aarch64")]
+                pci_address,
             } => {
                 let route = IrqRoute {
                     gsi,
                     source: IrqSource::Msi {
                         address: msi_address,
                         data: msi_data,
+                        #[cfg(target_arch = "aarch64")]
+                        pci_address,
                     },
                 };
                 match set_up_irq(IrqSetup::Route(route)) {
@@ -1595,7 +1595,6 @@ pub enum VmRequest {
     /// Command to use controller.
     UsbCommand(UsbControlCommand),
     /// Command to modify the gpu.
-    #[cfg(feature = "gpu")]
     GpuCommand(GpuControlCommand),
     /// Command to set battery.
     BatCommand(BatteryType, BatControlCommand),
@@ -1634,6 +1633,16 @@ pub enum VmRequest {
     Throttle(usize, u32),
     /// Returns unique descriptor of this VM.
     GetVmDescriptor,
+    /// Registers memory in guest.
+    RegisterMemory {
+        fd: SafeDescriptor,
+        offset: u64,
+        range_start: u64,
+        range_end: u64,
+        cache_coherent: bool,
+    },
+    /// Unregisters memory in guest.
+    UnregisterMemory { region_id: u64 },
 }
 
 /// NOTE: when making any changes to this enum please also update
@@ -1877,12 +1886,12 @@ impl Drop for DeviceSleepGuard<'_> {
                 .device_control_tube
                 .send(&DeviceControlCommand::WakeDevices)
             {
-                panic!("failed to request device wake after snapshot: {}", e);
+                panic!("failed to request device wake after snapshot: {e}");
             }
             match self.device_control_tube.recv() {
                 Ok(VmResponse::Ok) => (),
-                Ok(resp) => panic!("unexpected response to device wake request: {}", resp),
-                Err(e) => panic!("failed to get reply for device wake request: {}", e),
+                Ok(resp) => panic!("unexpected response to device wake request: {resp}"),
+                Err(e) => panic!("failed to get reply for device wake request: {e}"),
             }
         }
     }
@@ -1905,7 +1914,7 @@ impl VmRequest {
     #[allow(unused_variables)]
     pub fn execute(
         &self,
-        vm: &impl Vm,
+        vm: &dyn Vm,
         disk_host_tubes: &[Tube],
         snd_host_tubes: &[Tube],
         pm: &mut Option<Arc<Mutex<dyn PmResource + Send>>>,
@@ -2231,7 +2240,6 @@ impl VmRequest {
                 Some(tube) => handle_disk_command(command, tube),
                 None => VmResponse::Err(SysError::new(ENODEV)),
             },
-            #[cfg(feature = "gpu")]
             VmRequest::GpuCommand(ref cmd) => match gpu_control_tube {
                 Some(gpu_control) => {
                     let res = gpu_control.send(cmd);
@@ -2379,6 +2387,8 @@ impl VmRequest {
                     vm_fd,
                 }
             }
+            VmRequest::RegisterMemory { .. } => unreachable!(),
+            VmRequest::UnregisterMemory { .. } => unreachable!(),
         }
     }
 }
@@ -2394,7 +2404,7 @@ fn do_snapshot(
     compress_memory: bool,
     encrypt: bool,
     suspended_pvclock_state: &mut Option<hypervisor::ClockState>,
-    vm: &impl Vm,
+    vm: &dyn Vm,
 ) -> anyhow::Result<()> {
     let snapshot_start = Instant::now();
 
@@ -2551,7 +2561,7 @@ pub fn do_restore(
     mut restore_irqchip: impl FnMut(AnySnapshot) -> anyhow::Result<()>,
     require_encrypted: bool,
     suspended_pvclock_state: &mut Option<hypervisor::ClockState>,
-    vm: &impl Vm,
+    vm: &dyn Vm,
 ) -> anyhow::Result<()> {
     let restore_start = Instant::now();
     let _guard = VcpuSuspendGuard::new(&kick_vcpus, vcpu_size);
@@ -2684,6 +2694,8 @@ pub enum VmResponse {
     ErrString(String),
     /// The memory was registered into guest address space in memory slot number `slot`.
     RegisterMemory { slot: u32 },
+    /// Variant of the register memory but with region_id.
+    RegisterMemory2 { region_id: u64 },
     /// Results of balloon control commands.
     #[cfg(feature = "balloon")]
     BalloonStats {
@@ -2701,7 +2713,6 @@ pub enum VmResponse {
     PciHotPlugResponse { bus: u8 },
     /// Results of usb control commands.
     UsbResponse(UsbControlResult),
-    #[cfg(feature = "gpu")]
     /// Results of gpu control commands.
     GpuResponse(GpuControlResult),
     /// Results of battery control commands.
@@ -2726,9 +2737,12 @@ impl Display for VmResponse {
 
         match self {
             Ok => write!(f, "ok"),
-            Err(e) => write!(f, "error: {}", e),
-            ErrString(e) => write!(f, "error: {}", e),
-            RegisterMemory { slot } => write!(f, "memory registered in slot {}", slot),
+            Err(e) => write!(f, "error: {e}"),
+            ErrString(e) => write!(f, "error: {e}"),
+            RegisterMemory { slot } => write!(f, "memory registered in slot {slot}"),
+            RegisterMemory2 { region_id } => {
+                write!(f, "memory registered in region id {region_id}")
+            }
             #[cfg(feature = "balloon")]
             VmResponse::BalloonStats {
                 stats,
@@ -2752,12 +2766,11 @@ impl Display for VmResponse {
                     balloon_actual,
                 )
             }
-            UsbResponse(result) => write!(f, "usb control request get result {:?}", result),
+            UsbResponse(result) => write!(f, "usb control request get result {result:?}"),
             #[cfg(feature = "pci-hotplug")]
-            PciHotPlugResponse { bus } => write!(f, "pci hotplug bus {:?}", bus),
-            #[cfg(feature = "gpu")]
-            GpuResponse(result) => write!(f, "gpu control request result {:?}", result),
-            BatResponse(result) => write!(f, "{}", result),
+            PciHotPlugResponse { bus } => write!(f, "pci hotplug bus {bus:?}"),
+            GpuResponse(result) => write!(f, "gpu control request result {result:?}"),
+            BatResponse(result) => write!(f, "{result}"),
             SwapStatus(status) => {
                 write!(
                     f,
@@ -2766,10 +2779,10 @@ impl Display for VmResponse {
                         .unwrap_or_else(|_| "invalid_response".to_string()),
                 )
             }
-            DevicesState(status) => write!(f, "devices status: {:?}", status),
-            VcpuPidTidResponse { pid_tid_map } => write!(f, "vcpu pid tid map: {:?}", pid_tid_map),
+            DevicesState(status) => write!(f, "devices status: {status:?}"),
+            VcpuPidTidResponse { pid_tid_map } => write!(f, "vcpu pid tid map: {pid_tid_map:?}"),
             VmDescriptor { hypervisor, vm_fd } => {
-                write!(f, "hypervisor: {:?}, vm_fd: {:?}", hypervisor, vm_fd)
+                write!(f, "hypervisor: {hypervisor:?}, vm_fd: {vm_fd:?}")
             }
         }
     }
@@ -2873,11 +2886,10 @@ impl Display for VirtioIOMMUResponse {
         use self::VirtioIOMMUResponse::*;
         match self {
             Ok => write!(f, "ok"),
-            Err(e) => write!(f, "error: {}", e),
+            Err(e) => write!(f, "error: {e}"),
             VfioResponse(result) => write!(
                 f,
-                "The vfio-related virtio-iommu request got result: {:?}",
-                result
+                "The vfio-related virtio-iommu request got result: {result:?}"
             ),
         }
     }
@@ -2933,9 +2945,18 @@ mod tests {
             serde_json::to_vec(&source_error).expect("should serialize to json successfully");
         let target_error = serde_json::from_slice::<VmMemoryResponseError>(&serialized_bytes)
             .expect("should deserialize from json successfully");
+        assert_eq!(source_error.0.to_string(), target_error.0.to_string());
         assert_eq!(
-            format!("{:?}", source_error.0),
-            format!("{:?}", target_error.0)
+            source_error
+                .0
+                .chain()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            target_error
+                .0
+                .chain()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
         );
     }
 

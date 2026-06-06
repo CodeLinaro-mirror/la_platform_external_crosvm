@@ -2,51 +2,57 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#[cfg(any(target_os = "android", target_os = "linux"))]
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 
 use cros_fdt::apply_overlay;
 use cros_fdt::Error;
 use cros_fdt::Fdt;
-#[cfg(any(target_os = "android", target_os = "linux"))]
-use cros_fdt::Path;
+use cros_fdt::FdtNode;
 use cros_fdt::Result;
-#[cfg(any(target_os = "android", target_os = "linux"))]
 use devices::IommuDevType;
+use devices::PlatformBusResources;
 use vm_memory::GuestAddress;
 use vm_memory::GuestMemory;
 use vm_memory::MemoryRegionInformation;
 use vm_memory::MemoryRegionPurpose;
 
-#[cfg(any(target_os = "android", target_os = "linux"))]
-use crate::sys::linux::PlatformBusResources;
-
 /// Device tree overlay file
 pub struct DtbOverlay {
     /// Device tree overlay file to apply
     pub file: File,
-    /// Whether to filter out nodes that do not belong to assigned VFIO devices.
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    pub do_filter: bool,
+    /// Labels of nodes to include in the final device tree.
+    pub symbol_allowlist: Option<BTreeSet<String>>,
 }
 
 /// Apply multiple device tree overlays to the base FDT.
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
-pub fn apply_device_tree_overlays(fdt: &mut Fdt, overlays: Vec<DtbOverlay>) -> Result<()> {
-    for mut dtbo in overlays {
+pub fn apply_device_tree_overlays(
+    fdt: &mut Fdt,
+    overlays: &[DtbOverlay],
+    _devices: &[PlatformBusResources],
+    _phandles: &BTreeMap<&str, u32>,
+) -> Result<()> {
+    for dtbo in overlays {
         let mut buffer = Vec::new();
-        dtbo.file
+        (&dtbo.file)
             .read_to_end(&mut buffer)
             .map_err(Error::FdtIoError)?;
         let overlay = Fdt::from_blob(buffer.as_slice())?;
-        apply_overlay::<&str>(fdt, overlay, [])?;
+        if let Some(allowlist) = &dtbo.symbol_allowlist {
+            if !allowlist.is_empty() {
+                apply_overlay(fdt, overlay, allowlist)?;
+            }
+        } else {
+            apply_overlay::<&str>(fdt, overlay, [])?;
+        }
     }
     Ok(())
 }
 
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(unused))]
 fn get_iommu_phandle(
     iommu_type: IommuDevType,
     id: Option<u32>,
@@ -65,23 +71,24 @@ fn get_iommu_phandle(
     .ok_or_else(|| Error::MissingIommuPhandle(format!("{iommu_type:?}"), id))
 }
 
+#[cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(unused))]
+fn get_power_domain_phandle(offset: usize, phandles: &BTreeMap<&str, u32>) -> Result<u32> {
+    phandles
+        .get(format!("dev_pd{offset}").as_str())
+        .copied()
+        .ok_or(Error::MissingPowerDomain(offset))
+}
+
 // Find the device node at given path and update its `reg` and `interrupts` properties using
 // its platform resources.
-#[cfg(any(target_os = "android", target_os = "linux"))]
-fn update_device_nodes(
-    node_path: Path,
-    fdt: &mut Fdt,
+#[cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(unused))]
+fn patch_fdt_node(
+    node: &mut FdtNode,
     resources: &PlatformBusResources,
     phandles: &BTreeMap<&str, u32>,
+    power_domain_count: &mut usize,
 ) -> Result<()> {
     const GIC_FDT_IRQ_TYPE_SPI: u32 = 0;
-
-    let node = fdt.get_node_mut(node_path).ok_or_else(|| {
-        Error::InvalidPath(format!(
-            "cannot find FDT node for dt-symbol {}",
-            &resources.dt_symbol
-        ))
-    })?;
     let reg_val: Vec<u64> = resources
         .regions
         .iter()
@@ -103,32 +110,36 @@ fn update_device_nodes(
         let mut iommus_val = Vec::new();
         for (t, id, vsids) in &resources.iommus {
             let phandle = get_iommu_phandle(*t, *id, phandles)?;
-            iommus_val.push(phandle);
-            iommus_val.extend_from_slice(vsids);
+            for vsid in vsids {
+                iommus_val.push(phandle);
+                iommus_val.push(*vsid);
+            }
         }
         node.set_prop("iommus", iommus_val)?;
+    }
+
+    if resources.requires_power_domain {
+        let phandle = get_power_domain_phandle(*power_domain_count, phandles)?;
+        node.set_prop("power-domains", phandle)?;
+        *power_domain_count += 1;
     }
 
     Ok(())
 }
 
 /// Apply multiple device tree overlays to the base FDT.
-///
-/// # Arguments
-///
-/// * `fdt` - The base FDT
-/// * `overlays` - A vector of overlay files to apply
-/// * `devices` - A vector of device resource descriptors to amend the overlay nodes with
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub fn apply_device_tree_overlays(
     fdt: &mut Fdt,
-    overlays: Vec<DtbOverlay>,
-    mut devices: Vec<PlatformBusResources>,
+    overlays: &[DtbOverlay],
+    devices: &[PlatformBusResources],
     phandles: &BTreeMap<&str, u32>,
 ) -> Result<()> {
-    for mut dtbo in overlays {
+    let mut power_domain_count = 0;
+    let mut devices: Vec<&_> = devices.iter().collect();
+    for dtbo in overlays {
         let mut buffer = Vec::new();
-        dtbo.file
+        (&dtbo.file)
             .read_to_end(&mut buffer)
             .map_err(Error::FdtIoError)?;
         let mut overlay = Fdt::from_blob(buffer.as_slice())?;
@@ -147,14 +158,22 @@ pub fn apply_device_tree_overlays(
 
         // Update device nodes found in this overlay, and then apply the overlay.
         for (path, res) in node_paths.into_iter().zip(&devs_in_overlay) {
-            update_device_nodes(path, &mut overlay, res, phandles)?;
+            let node = overlay.get_node_mut(path).ok_or_else(|| {
+                Error::InvalidPath(format!(
+                    "cannot find FDT node for dt-symbol {}",
+                    &res.dt_symbol
+                ))
+            })?;
+            patch_fdt_node(node, res, phandles, &mut power_domain_count)?;
         }
 
-        // Unfiltered DTBOs applied as whole.
-        if !dtbo.do_filter {
+        // Apply overlay, optionally filtered by label allowlist.
+        if let Some(allowlist) = &dtbo.symbol_allowlist {
+            if !allowlist.is_empty() {
+                apply_overlay(fdt, overlay, allowlist)?;
+            }
+        } else {
             apply_overlay::<&str>(fdt, overlay, [])?;
-        } else if !devs_in_overlay.is_empty() {
-            apply_overlay(fdt, overlay, devs_in_overlay.iter().map(|r| &r.dt_symbol))?;
         }
     }
 
@@ -179,7 +198,7 @@ pub fn create_memory_node(fdt: &mut Fdt, guest_mem: &GuestMemory) -> Result<()> 
             MemoryRegionPurpose::GuestMemoryRegion => true,
             MemoryRegionPurpose::ProtectedFirmwareRegion => true,
             MemoryRegionPurpose::ReservedMemory => true,
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            #[cfg(target_arch = "aarch64")]
             MemoryRegionPurpose::StaticSwiotlbRegion => true,
         })
         .collect();
@@ -279,4 +298,161 @@ pub fn reserved_memory_regions_from_guest_mem(
             no_map: true,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_patch_fdt_node() {
+        let mut fdt = Fdt::new(&[]);
+        let root = fdt.root_mut();
+
+        let resources = PlatformBusResources {
+            dt_symbol: "test".to_string(),
+            regions: vec![(0x1000, 0x100)],
+            irqs: vec![(5, 1)],
+            iommus: vec![(IommuDevType::PkvmPviommu, Some(1), vec![10])],
+            requires_power_domain: true,
+        };
+
+        let mut phandles = BTreeMap::new();
+        phandles.insert("dev_pd0", 42);
+        phandles.insert("pviommu1", 43);
+
+        let mut power_domain_count = 0;
+
+        patch_fdt_node(root, &resources, &phandles, &mut power_domain_count).unwrap();
+
+        assert_eq!(root.get_prop("reg"), Some(vec![0x1000u64, 0x100]));
+        assert_eq!(root.get_prop("interrupts"), Some(vec![0u32, 5, 1]));
+        assert_eq!(root.get_prop("power-domains"), Some(vec![42u32]));
+        assert_eq!(root.get_prop("iommus"), Some(vec![43u32, 10]));
+        assert_eq!(power_domain_count, 1);
+    }
+
+    #[test]
+    fn test_patch_fdt_node_power_domain_offsets() {
+        let mut fdt = Fdt::new(&[]);
+        let root = fdt.root_mut();
+
+        let resources = PlatformBusResources {
+            dt_symbol: "test".to_string(),
+            regions: vec![],
+            irqs: vec![],
+            iommus: vec![],
+            requires_power_domain: true,
+        };
+
+        let mut phandles = BTreeMap::new();
+        phandles.insert("dev_pd1", 42);
+
+        let mut power_domain_count = 1;
+
+        patch_fdt_node(root, &resources, &phandles, &mut power_domain_count).unwrap();
+
+        assert_eq!(root.get_prop("power-domains"), Some(vec![42u32]));
+        assert_eq!(power_domain_count, 2);
+    }
+
+    #[test]
+    fn test_patch_fdt_node_multiple_properties() {
+        let mut fdt = Fdt::new(&[]);
+        let root = fdt.root_mut();
+
+        let resources = PlatformBusResources {
+            dt_symbol: "test".to_string(),
+            regions: vec![(0x1000, 0x100), (0x2000, 0x200)],
+            irqs: vec![(5, 1), (6, 2)],
+            iommus: vec![
+                (IommuDevType::PkvmPviommu, Some(1), vec![10]),
+                (IommuDevType::PkvmPviommu, Some(2), vec![20]),
+            ],
+            requires_power_domain: false,
+        };
+
+        let mut phandles = BTreeMap::new();
+        phandles.insert("pviommu1", 42);
+        phandles.insert("pviommu2", 43);
+
+        let mut power_domain_count = 0;
+
+        patch_fdt_node(root, &resources, &phandles, &mut power_domain_count).unwrap();
+
+        assert_eq!(
+            root.get_prop("reg"),
+            Some(vec![0x1000u64, 0x100, 0x2000, 0x200])
+        );
+        assert_eq!(root.get_prop("interrupts"), Some(vec![0u32, 5, 1, 0, 6, 2]));
+        assert_eq!(root.get_prop("iommus"), Some(vec![42u32, 10, 43, 20]));
+    }
+
+    #[test]
+    fn test_patch_fdt_node_non_root() {
+        let mut fdt = Fdt::new(&[]);
+        let root = fdt.root_mut();
+        let subnode = root.subnode_mut("subnode").unwrap();
+
+        let resources = PlatformBusResources {
+            dt_symbol: "test".to_string(),
+            regions: vec![(0x1000, 0x100)],
+            irqs: vec![],
+            iommus: vec![],
+            requires_power_domain: false,
+        };
+
+        let phandles = BTreeMap::new();
+        let mut power_domain_count = 0;
+
+        patch_fdt_node(subnode, &resources, &phandles, &mut power_domain_count).unwrap();
+
+        assert_eq!(subnode.get_prop("reg"), Some(vec![0x1000u64, 0x100]));
+    }
+
+    #[test]
+    fn test_patch_fdt_node_non_pkvm_iommu() {
+        let mut fdt = Fdt::new(&[]);
+        let root = fdt.root_mut();
+
+        let resources = PlatformBusResources {
+            dt_symbol: "test".to_string(),
+            regions: vec![],
+            irqs: vec![],
+            iommus: vec![(IommuDevType::VirtioIommu, Some(1), vec![10])],
+            requires_power_domain: false,
+        };
+
+        let phandles = BTreeMap::new();
+        let mut power_domain_count = 0;
+
+        let result = patch_fdt_node(root, &resources, &phandles, &mut power_domain_count);
+        assert!(matches!(
+            result,
+            Err(Error::MissingIommuPhandle(msg, id)) if msg == "VirtioIommu" && id == Some(1)
+        ));
+    }
+
+    #[test]
+    fn test_patch_fdt_node_missing_phandle() {
+        let mut fdt = Fdt::new(&[]);
+        let root = fdt.root_mut();
+
+        let resources = PlatformBusResources {
+            dt_symbol: "test".to_string(),
+            regions: vec![],
+            irqs: vec![],
+            iommus: vec![(IommuDevType::PkvmPviommu, Some(1), vec![10])],
+            requires_power_domain: false,
+        };
+
+        let phandles = BTreeMap::new();
+        let mut power_domain_count = 0;
+
+        let result = patch_fdt_node(root, &resources, &phandles, &mut power_domain_count);
+        assert!(matches!(
+            result,
+            Err(Error::MissingIommuPhandle(msg, id)) if msg == "PkvmPviommu" && id == Some(1)
+        ));
+    }
 }

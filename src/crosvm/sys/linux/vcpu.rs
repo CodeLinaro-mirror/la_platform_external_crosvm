@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 #[cfg(target_arch = "x86_64")]
 use std::time::Duration;
 
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 use aarch64::AArch64 as Arch;
 use anyhow::Context;
 use anyhow::Result;
@@ -124,44 +124,34 @@ pub fn set_vcpu_thread_scheduling(
 }
 
 // Sets up a vcpu and converts it into a runnable vcpu.
-pub fn runnable_vcpu<V>(
+pub fn runnable_vcpu(
     cpu_id: usize,
     vcpu_id: usize,
-    vcpu: Option<V>,
+    vcpu: Option<Arc<dyn VcpuArch>>,
     vcpu_init: VcpuInitArch,
-    vm: impl VmArch,
-    irq_chip: &mut dyn IrqChipArch,
+    vm: Arc<dyn VmArch>,
+    irq_chip: &dyn IrqChipArch,
     vcpu_count: usize,
     cpu_config: Option<CpuConfigArch>,
-) -> Result<V>
-where
-    V: VcpuArch,
-{
-    let mut vcpu = match vcpu {
+) -> Result<Arc<dyn VcpuArch>> {
+    let vcpu = match vcpu {
         Some(v) => v,
         None => {
             // If vcpu is None, it means this arch/hypervisor requires create_vcpu to be called from
             // the vcpu thread.
-            match vm
-                .create_vcpu(vcpu_id)
-                .context("failed to create vcpu")?
-                .downcast::<V>()
-            {
-                Ok(v) => *v,
-                Err(_) => panic!("VM created wrong type of VCPU"),
-            }
+            vm.create_vcpu(vcpu_id).context("failed to create vcpu")?
         }
     };
 
     irq_chip
-        .add_vcpu(cpu_id, &vcpu)
+        .add_vcpu(cpu_id, vcpu.clone())
         .context("failed to add vcpu to irq chip")?;
 
     Arch::configure_vcpu(
-        &vm,
+        &*vm,
         vm.get_hypervisor(),
         irq_chip,
-        &mut vcpu,
+        &*vcpu,
         vcpu_init,
         cpu_id,
         vcpu_count,
@@ -218,23 +208,21 @@ pub fn remove_vcpu_signal_handler() -> Result<()> {
     clear_signal_handler(SIGRTMIN() + 0).context("error unregistering signal handler")
 }
 
-fn vcpu_loop<V>(
+fn vcpu_loop(
     mut run_mode: VmRunMode,
     cpu_id: usize,
-    mut vcpu: V,
-    irq_chip: Box<dyn IrqChipArch + 'static>,
+    vcpu: Arc<dyn VcpuArch>,
+    irq_chip: Arc<dyn IrqChipArch>,
     run_rt: bool,
     delay_rt: bool,
     io_bus: Bus,
     mmio_bus: Bus,
+    hypercall_bus: Bus,
     from_main_tube: mpsc::Receiver<VcpuControl>,
     #[cfg(feature = "gdb")] to_gdb_tube: Option<mpsc::Sender<VcpuDebugStatusMessage>>,
     #[cfg(feature = "gdb")] guest_mem: GuestMemory,
     #[cfg(target_arch = "x86_64")] bus_lock_ratelimit_ctrl: Arc<Mutex<Ratelimit>>,
-) -> ExitState
-where
-    V: VcpuArch,
-{
+) -> ExitState {
     let mut interrupted_by_signal = false;
 
     loop {
@@ -293,7 +281,7 @@ where
                         VcpuControl::Debug(d) => {
                             if let Err(e) = crate::crosvm::gdb::vcpu_control_debug(
                                 cpu_id,
-                                &vcpu,
+                                &*vcpu,
                                 &guest_mem,
                                 d,
                                 to_gdb_tube.as_ref(),
@@ -373,7 +361,7 @@ where
         // thread kicks this vcpu as a result of some VmControl operation. In most IrqChip
         // implementations HLT instructions do not make it to crosvm, and thus this is a
         // no-op that always returns VcpuRunState::Runnable.
-        match irq_chip.wait_until_runnable(vcpu.as_vcpu()) {
+        match irq_chip.wait_until_runnable(&*vcpu) {
             Ok(VcpuRunState::Runnable) => {}
             Ok(VcpuRunState::Interrupted) => interrupted_by_signal = true,
             Err(e) => error!(
@@ -414,6 +402,13 @@ where
                         error!("failed to handle mmio: {}", e);
                     }
                 }
+                Ok(VcpuExit::Hypercall) => {
+                    if let Err(e) =
+                        vcpu.handle_hypercall(&mut |params| hypercall_bus.handle_hypercall(params))
+                    {
+                        error!("failed to handle hypercall: {}", e);
+                    }
+                }
                 Ok(VcpuExit::IoapicEoi { vector }) => {
                     if let Err(e) = irq_chip.broadcast_eoi(vector) {
                         error!(
@@ -449,7 +444,7 @@ where
                 }
                 Ok(VcpuExit::SystemEventCrash) => {
                     info!("system crash event on vcpu {}", cpu_id);
-                    return ExitState::Stop;
+                    return ExitState::GuestPanic;
                 }
                 Ok(VcpuExit::Debug) => {
                     #[cfg(feature = "gdb")]
@@ -504,7 +499,7 @@ where
             vcpu.set_immediate_exit(false);
         }
 
-        if let Err(e) = irq_chip.inject_interrupts(vcpu.as_vcpu()) {
+        if let Err(e) = irq_chip.inject_interrupts(&*vcpu) {
             error!("failed to inject interrupts for vcpu {}: {}", cpu_id, e);
         }
     }
@@ -517,13 +512,13 @@ pub struct VcpuPidTid {
     pub thread_id: u32,
 }
 
-pub fn run_vcpu<V>(
+pub fn run_vcpu(
     cpu_id: usize,
     vcpu_id: usize,
-    vcpu: Option<V>,
+    vcpu: Option<Arc<dyn VcpuArch>>,
     vcpu_init: VcpuInitArch,
-    vm: impl VmArch + 'static,
-    mut irq_chip: Box<dyn IrqChipArch + 'static>,
+    vm: Arc<dyn VmArch>,
+    irq_chip: Arc<dyn IrqChipArch>,
     vcpu_count: usize,
     run_rt: bool,
     vcpu_affinity: CpuSet,
@@ -531,6 +526,7 @@ pub fn run_vcpu<V>(
     start_barrier: Arc<Barrier>,
     mut io_bus: Bus,
     mut mmio_bus: Bus,
+    mut hypercall_bus: Bus,
     vm_evt_wrtube: SendTube,
     from_main_tube: mpsc::Receiver<VcpuControl>,
     #[cfg(feature = "gdb")] to_gdb_tube: Option<mpsc::Sender<VcpuDebugStatusMessage>>,
@@ -542,12 +538,13 @@ pub fn run_vcpu<V>(
     run_mode: VmRunMode,
     boost_uclamp: bool,
     vcpu_pid_tid_tube: mpsc::Sender<VcpuPidTid>,
-) -> Result<JoinHandle<()>>
-where
-    V: VcpuArch + 'static,
-{
+) -> Result<JoinHandle<()>> {
+    #[cfg(target_os = "linux")]
+    let thread_name = format!("crosvm_vcpu{cpu_id}");
+    #[cfg(target_os = "android")]
+    let thread_name = format!("vcpu{cpu_id}");
     thread::Builder::new()
-        .name(format!("crosvm_vcpu{}", cpu_id))
+        .name(thread_name)
         .spawn(move || {
             // Having a closure returning ExitState guarentees that we
             // send a VmEventType on all code paths after the closure
@@ -583,7 +580,7 @@ where
                     vcpu,
                     vcpu_init,
                     vm,
-                    irq_chip.as_mut(),
+                    irq_chip.as_ref(),
                     vcpu_count,
                     cpu_config,
                 );
@@ -598,20 +595,22 @@ where
                     }
                 };
 
-                set_vcpu_thread_local(Some(&vcpu), SIGRTMIN() + 0);
+                set_vcpu_thread_local(Some(&*vcpu), SIGRTMIN() + 0);
 
                 mmio_bus.set_access_id(cpu_id);
                 io_bus.set_access_id(cpu_id);
+                hypercall_bus.set_access_id(cpu_id);
 
                 let vcpu_exit_state = vcpu_loop(
                     run_mode,
                     cpu_id,
                     vcpu,
-                    irq_chip,
+                    irq_chip.clone(),
                     run_rt,
                     delay_rt,
                     io_bus,
                     mmio_bus,
+                    hypercall_bus,
                     from_main_tube,
                     #[cfg(feature = "gdb")]
                     to_gdb_tube,
@@ -632,8 +631,7 @@ where
                 ExitState::Stop => VmEventType::Exit,
                 ExitState::Reset => VmEventType::Reset,
                 ExitState::Crash => VmEventType::Crash,
-                // vcpu_loop doesn't exit with GuestPanic.
-                ExitState::GuestPanic => unreachable!(),
+                ExitState::GuestPanic => VmEventType::GuestPanic,
                 ExitState::WatchdogReset => VmEventType::WatchdogReset,
             };
             if let Err(e) = vm_evt_wrtube.send::<VmEventType>(&final_event_data) {

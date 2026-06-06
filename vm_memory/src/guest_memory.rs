@@ -55,6 +55,8 @@ pub enum Error {
     FiledBackedOpenFailed(#[source] std::io::Error),
     #[error("invalid guest address {0}")]
     InvalidGuestAddress(GuestAddress),
+    #[error("invalid guest range at {0} of size {1}")]
+    InvalidGuestRange(GuestAddress, u64),
     #[error("invalid offset {0}")]
     InvalidOffset(u64),
     #[error("size {0} must not be zero")]
@@ -140,7 +142,7 @@ pub enum MemoryRegionPurpose {
     /// guest.
     ReservedMemory,
 
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     StaticSwiotlbRegion,
 }
 
@@ -270,6 +272,14 @@ impl MemoryRegion {
     fn contains(&self, addr: GuestAddress) -> bool {
         addr >= self.guest_base && addr < self.end()
     }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))] // unused on windows
+    fn contains_range(&self, addr: GuestAddress, size: u64) -> bool {
+        let Some(end_addr) = addr.checked_add(size) else {
+            return false;
+        };
+        addr >= self.guest_base && end_addr <= self.end()
+    }
 }
 
 /// Tracks memory regions and where they are mapped in the guest, along with shm
@@ -278,7 +288,7 @@ impl MemoryRegion {
 pub struct GuestMemory {
     regions: Arc<[MemoryRegion]>,
     locked: bool,
-    use_dontneed_locked: bool,
+    use_punchhole_locked: bool,
 }
 
 impl AsRawDescriptors for GuestMemory {
@@ -337,7 +347,7 @@ impl GuestMemory {
                 if last
                     .guest_base
                     .checked_add(last.mapping.size() as u64)
-                    .map_or(true, |a| a > range.0)
+                    .is_none_or(|a| a > range.0)
                 {
                     return Err(Error::MemoryRegionOverlap);
                 }
@@ -387,7 +397,7 @@ impl GuestMemory {
         Ok(GuestMemory {
             regions: Arc::from(regions),
             locked: false,
-            use_dontneed_locked: false,
+            use_punchhole_locked: false,
         })
     }
 
@@ -429,7 +439,7 @@ impl GuestMemory {
         Ok(GuestMemory {
             regions: Arc::from(regions),
             locked: false,
-            use_dontneed_locked: false,
+            use_punchhole_locked: false,
         })
     }
 
@@ -438,9 +448,9 @@ impl GuestMemory {
         self.locked
     }
 
-    // Whether `MemoryPolicy::USE_DONTNEED_LOCKED` was set.
-    pub fn use_dontneed_locked(&self) -> bool {
-        self.use_dontneed_locked
+    // Whether `MemoryPolicy::USE_PUNCHHOLE_LOCKED` was set.
+    pub fn use_punchhole_locked(&self) -> bool {
+        self.use_punchhole_locked
     }
 
     /// Returns the end address of memory.
@@ -856,11 +866,7 @@ impl GuestMemory {
         // Assume no overlap among regions
         let (mapping, offset, _) = self.find_region(guest_addr)?;
 
-        if mapping
-            .size()
-            .checked_sub(offset)
-            .map_or(true, |v| v < size)
-        {
+        if mapping.size().checked_sub(offset).is_none_or(|v| v < size) {
             return Err(Error::InvalidGuestAddress(guest_addr));
         }
 

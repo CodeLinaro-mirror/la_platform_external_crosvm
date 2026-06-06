@@ -191,8 +191,8 @@ impl arch::LinuxArch for Riscv64 {
         )])
     }
 
-    fn get_system_allocator_config<V: Vm>(
-        vm: &V,
+    fn get_system_allocator_config(
+        vm: &dyn Vm,
         _arch_memory_layout: &Self::ArchMemoryLayout,
     ) -> SystemAllocatorConfig {
         let (high_mmio_base, high_mmio_size) =
@@ -208,7 +208,7 @@ impl arch::LinuxArch for Riscv64 {
         }
     }
 
-    fn build_vm<V, Vcpu>(
+    fn build_vm(
         mut components: VmComponents,
         _arch_memory_layout: &Self::ArchMemoryLayout,
         _vm_evt_wrtube: &SendTube,
@@ -216,10 +216,10 @@ impl arch::LinuxArch for Riscv64 {
         serial_parameters: &BTreeMap<(SerialHardware, u8), SerialParameters>,
         serial_jail: Option<Minijail>,
         (_bat_type, _bat_jail): (Option<BatteryType>, Option<Minijail>),
-        mut vm: V,
+        vm: Arc<dyn VmRiscv64>,
         ramoops_region: Option<arch::pstore::RamoopsRegion>,
         devices: Vec<(Box<dyn BusDeviceObj>, Option<Minijail>)>,
-        irq_chip: &mut dyn IrqChipRiscv64,
+        irq_chip: Arc<dyn IrqChipRiscv64>,
         vcpu_ids: &mut Vec<usize>,
         _dump_device_tree_blob: Option<PathBuf>,
         _debugcon_jail: Option<Minijail>,
@@ -228,11 +228,7 @@ impl arch::LinuxArch for Riscv64 {
         device_tree_overlays: Vec<DtbOverlay>,
         fdt_position: Option<FdtPosition>,
         _no_pmu: bool,
-    ) -> std::result::Result<RunnableLinuxVm<V, Vcpu>, Self::Error>
-    where
-        V: VmRiscv64,
-        Vcpu: VcpuRiscv64,
-    {
+    ) -> std::result::Result<RunnableLinuxVm, Self::Error> {
         if components.hv_cfg.protection_type == ProtectionType::Protected {
             return Err(Error::ProtectedVmUnsupported);
         }
@@ -243,6 +239,7 @@ impl arch::LinuxArch for Riscv64 {
 
         // Riscv doesn't really use the io bus like x86, so just create an empty bus.
         let io_bus = Arc::new(Bus::new(BusType::Io));
+        let hypercall_bus = Arc::new(Bus::new(BusType::Hypercall));
 
         let com_evt_1_3 = Event::new().map_err(Error::CreateEvent)?;
         let com_evt_2_4 = Event::new().map_err(Error::CreateEvent)?;
@@ -269,13 +266,13 @@ impl arch::LinuxArch for Riscv64 {
         let (pci, pci_irqs, mut pid_debug_label_map, _amls, _gpe_scope_amls) =
             arch::generate_pci_root(
                 pci_devices,
-                irq_chip.as_irq_chip_mut(),
+                &*irq_chip,
                 Arc::clone(&mmio_bus),
                 GuestAddress(RISCV64_PCI_CFG_BASE),
                 8,
                 Arc::clone(&io_bus),
                 system_allocator,
-                &mut vm,
+                &*vm,
                 devices::IMSIC_MAX_INT_IDS as usize,
                 None,
                 #[cfg(feature = "swap")]
@@ -296,12 +293,13 @@ impl arch::LinuxArch for Riscv64 {
         let (platform_devices, mut platform_pid_debug_label_map, dev_resources) =
             arch::sys::linux::generate_platform_bus(
                 platform_devices,
-                irq_chip.as_irq_chip_mut(),
+                &*irq_chip,
                 &mmio_bus,
                 system_allocator,
-                &mut vm,
+                &*vm,
                 #[cfg(feature = "swap")]
                 swap_controller,
+                &mut None,
                 components.hv_cfg.protection_type,
             )
             .map_err(Error::CreatePlatformBus)?;
@@ -329,7 +327,7 @@ impl arch::LinuxArch for Riscv64 {
 
         // separate out image loading from other setup to get a specific error for
         // image loading
-        let initrd;
+        let initrd: Option<(GuestAddress, u32)>;
         let kernel_initrd_end = match components.vm_image {
             VmImage::Bios(ref _bios) => {
                 return Err(Error::ImageTypeUnsupported);
@@ -362,14 +360,10 @@ impl arch::LinuxArch for Riscv64 {
         };
 
         // Creates vcpus early as the irqchip needs them created to attach interrupts.
-        let vcpu_count = components.vcpu_count;
+        let vcpu_count = components.vcpu_properties.len();
         let mut vcpus = Vec::with_capacity(vcpu_count);
         for vcpu_id in 0..vcpu_count {
-            let vcpu: Vcpu = *vm
-                .create_vcpu(vcpu_id)
-                .map_err(Error::CreateVcpu)?
-                .downcast::<Vcpu>()
-                .map_err(|_| Error::DowncastVcpu)?;
+            let vcpu = vm.create_vcpu(vcpu_id).map_err(Error::CreateVcpu)?;
             vcpus.push(vcpu);
             vcpu_ids.push(vcpu_id);
         }
@@ -377,6 +371,7 @@ impl arch::LinuxArch for Riscv64 {
         irq_chip.finalize().map_err(Error::FinalizeIrqChip)?;
 
         irq_chip
+            .clone()
             .finalize_devices(system_allocator, &io_bus, &mmio_bus)
             .map_err(Error::FinalizeDevices)?;
         let (aia_num_ids, aia_num_sources) = irq_chip.get_num_ids_sources();
@@ -417,7 +412,7 @@ impl arch::LinuxArch for Riscv64 {
             pci_cfg,
             &pci_ranges,
             dev_resources,
-            components.vcpu_count as u32,
+            components.vcpu_properties.len() as u32,
             fdt_offset,
             aia_num_ids,
             aia_num_sources,
@@ -437,12 +432,13 @@ impl arch::LinuxArch for Riscv64 {
 
         Ok(RunnableLinuxVm {
             vm,
-            vcpu_count: components.vcpu_count,
+            vcpu_count: components.vcpu_properties.len(),
             vcpus: Some(vcpus),
             vcpu_init,
             vcpu_affinity: components.vcpu_affinity,
             no_smt: false,
-            irq_chip: irq_chip.try_box_clone().map_err(Error::CloneIrqChip)?,
+            irq_chip,
+            hypercall_bus,
             io_bus,
             mmio_bus,
             pid_debug_label_map,
@@ -460,14 +456,14 @@ impl arch::LinuxArch for Riscv64 {
         })
     }
 
-    fn configure_vcpu<V: Vm>(
-        _vm: &V,
+    fn configure_vcpu(
+        _vm: &dyn Vm,
         _hypervisor: &dyn Hypervisor,
-        _irq_chip: &mut dyn IrqChipRiscv64,
-        vcpu: &mut dyn VcpuRiscv64,
+        _irq_chip: &dyn IrqChipRiscv64,
+        vcpu: &dyn VcpuRiscv64,
         _vcpu_init: VcpuInitRiscv64,
         vcpu_id: usize,
-        _num_cpus: usize,
+        _num_vcpus: usize,
         cpu_config: Option<CpuConfigRiscv64>,
     ) -> std::result::Result<(), Self::Error> {
         vcpu.set_one_reg(VcpuRegister::Core(CoreRegister::Pc), get_kernel_addr().0)
@@ -483,8 +479,8 @@ impl arch::LinuxArch for Riscv64 {
         Ok(())
     }
 
-    fn register_pci_device<V: VmRiscv64, Vcpu: VcpuRiscv64>(
-        _linux: &mut RunnableLinuxVm<V, Vcpu>,
+    fn register_pci_device(
+        _linux: &mut RunnableLinuxVm,
         _device: Box<dyn PciDevice>,
         _minijail: Option<Minijail>,
         _resources: &mut SystemAllocator,
@@ -513,11 +509,11 @@ impl arch::LinuxArch for Riscv64 {
 }
 
 #[cfg(feature = "gdb")]
-impl<T: VcpuRiscv64> arch::GdbOps<T> for Riscv64 {
+impl arch::GdbOps for Riscv64 {
     type Error = Error;
 
     fn read_memory(
-        _vcpu: &T,
+        _vcpu: &dyn VcpuRiscv64,
         _guest_mem: &GuestMemory,
         _vaddr: GuestAddress,
         _len: usize,
@@ -526,7 +522,7 @@ impl<T: VcpuRiscv64> arch::GdbOps<T> for Riscv64 {
     }
 
     fn write_memory(
-        _vcpu: &T,
+        _vcpu: &dyn VcpuRiscv64,
         _guest_mem: &GuestMemory,
         _vaddr: GuestAddress,
         _buf: &[u8],
@@ -534,31 +530,41 @@ impl<T: VcpuRiscv64> arch::GdbOps<T> for Riscv64 {
         unimplemented!();
     }
 
-    fn read_registers(_vcpu: &T) -> Result<<GdbArch as Arch>::Registers> {
+    fn read_registers(_vcpu: &dyn VcpuRiscv64) -> Result<<GdbArch as Arch>::Registers> {
         unimplemented!();
     }
 
-    fn write_registers(_vcpu: &T, _regs: &<GdbArch as Arch>::Registers) -> Result<()> {
+    fn write_registers(
+        _vcpu: &dyn VcpuRiscv64,
+        _regs: &<GdbArch as Arch>::Registers,
+    ) -> Result<()> {
         unimplemented!();
     }
 
-    fn read_register(_vcpu: &T, _reg_id: <GdbArch as Arch>::RegId) -> Result<Vec<u8>> {
+    fn read_register(
+        _vcpu: &dyn VcpuRiscv64,
+        _reg_id: <GdbArch as Arch>::RegId,
+    ) -> Result<Vec<u8>> {
         unimplemented!();
     }
 
-    fn write_register(_vcpu: &T, _reg_id: <GdbArch as Arch>::RegId, _data: &[u8]) -> Result<()> {
+    fn write_register(
+        _vcpu: &dyn VcpuRiscv64,
+        _reg_id: <GdbArch as Arch>::RegId,
+        _data: &[u8],
+    ) -> Result<()> {
         unimplemented!();
     }
 
-    fn enable_singlestep(_vcpu: &T) -> Result<()> {
+    fn enable_singlestep(_vcpu: &dyn VcpuRiscv64) -> Result<()> {
         unimplemented!();
     }
 
-    fn get_max_hw_breakpoints(_vcpu: &T) -> Result<usize> {
+    fn get_max_hw_breakpoints(_vcpu: &dyn VcpuRiscv64) -> Result<usize> {
         unimplemented!();
     }
 
-    fn set_hw_breakpoints(_vcpu: &T, _breakpoints: &[GuestAddress]) -> Result<()> {
+    fn set_hw_breakpoints(_vcpu: &dyn VcpuRiscv64, _breakpoints: &[GuestAddress]) -> Result<()> {
         unimplemented!();
     }
 }
@@ -569,10 +575,7 @@ fn get_high_mmio_base_size(mem_size: u64, guest_phys_addr_bits: u8) -> (u64, u64
     let size = guest_phys_end
         .checked_sub(high_mmio_base)
         .unwrap_or_else(|| {
-            panic!(
-                "guest_phys_end {:#x} < high_mmio_base {:#x}",
-                guest_phys_end, high_mmio_base,
-            );
+            panic!("guest_phys_end {guest_phys_end:#x} < high_mmio_base {high_mmio_base:#x}",);
         });
     (high_mmio_base, size)
 }

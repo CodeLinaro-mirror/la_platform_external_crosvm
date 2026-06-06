@@ -18,7 +18,6 @@ use log::warn;
 pub mod ioctl;
 #[macro_use]
 pub mod syslog;
-mod acpi_event;
 mod capabilities;
 mod descriptor;
 mod event;
@@ -26,7 +25,6 @@ mod file;
 mod file_traits;
 mod mmap;
 mod net;
-mod netlink;
 mod notifiers;
 pub mod platform_timer_resolution;
 mod poll;
@@ -59,7 +57,6 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub use acpi_event::*;
 pub use capabilities::drop_capabilities;
 pub use event::EventExt;
 pub(crate) use event::PlatformEvent;
@@ -87,7 +84,6 @@ pub(in crate::sys) use net::sendmsg_nosignal as sendmsg;
 pub(in crate::sys) use net::sockaddr_un;
 pub(in crate::sys) use net::sockaddrv4_to_lib_c;
 pub(in crate::sys) use net::sockaddrv6_to_lib_c;
-pub use netlink::*;
 pub use poll::EventContext;
 pub use priority::*;
 pub use sched::*;
@@ -116,6 +112,9 @@ use crate::Pid;
 pub type Uid = libc::uid_t;
 pub type Gid = libc::gid_t;
 pub type Mode = libc::mode_t;
+
+// Directory that holds cpu sysinfo files.
+const CPU_DIR: &str = "/sys/devices/system/cpu";
 
 /// Safe wrapper for PR_SET_NAME(2const)
 #[inline(always)]
@@ -243,6 +242,34 @@ pub fn fallocate<F: AsRawDescriptor>(
     // and check the return value.
     syscall!(unsafe { libc::fallocate64(file.as_raw_descriptor(), mode.into(), offset, len) })
         .map(|_| ())
+}
+
+/// Arguments for how `openat2(2)` should open the target path.
+#[repr(C)]
+#[derive(Default, Debug, Copy, Clone)]
+pub struct open_how {
+    /// Flags for the open operation (e.g. `O_RDONLY`).
+    pub flags: u64,
+    /// Mode for the created file (if `O_CREAT` is set).
+    pub mode: u64,
+    /// Resolution flags (e.g. `RESOLVE_IN_ROOT`).
+    pub resolve: u64,
+}
+
+/// Safe wrapper for `openat2(2)`.
+pub fn openat2<D: AsRawDescriptor>(dir: &D, name: &std::ffi::CStr, how: &open_how) -> Result<File> {
+    // SAFETY:
+    // Safe because the syscall is provided with valid arguments and its return value is checked.
+    syscall!(unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir.as_raw_descriptor(),
+            name.as_ptr(),
+            how as *const open_how,
+            std::mem::size_of::<open_how>() as libc::size_t,
+        )
+    })
+    .map(|fd| unsafe { File::from_raw_descriptor(fd as RawFd) })
 }
 
 /// Safe wrapper for `fstat()`.
@@ -640,14 +667,28 @@ pub fn move_proc_to_cgroup(cgroup_path: PathBuf, process_id: Pid) -> Result<()> 
     move_to_cgroup(cgroup_path, process_id, "cgroup.procs")
 }
 
+fn read_sysfs_cpu_info_in_dir(cpu_dir: &str, cpu_id: usize, property: &str) -> Result<String> {
+    let path = Path::new(cpu_dir)
+        .join(format!("cpu{cpu_id}"))
+        .join(property);
+
+    std::fs::read_to_string(path).map_err(|e| e.into())
+}
+
 /// Queries the property of a specified CPU sysfs node.
 fn parse_sysfs_cpu_info_vec(cpu_id: usize, property: &str) -> Result<Vec<u32>> {
-    let path = format!("/sys/devices/system/cpu/cpu{cpu_id}/{property}");
-    let res: Result<Vec<_>> = std::fs::read_to_string(path)?
+    parse_sysfs_cpu_info_vec_in_dir(CPU_DIR, cpu_id, property)
+}
+
+fn parse_sysfs_cpu_info_vec_in_dir(
+    cpu_dir: &str,
+    cpu_id: usize,
+    property: &str,
+) -> Result<Vec<u32>> {
+    read_sysfs_cpu_info_in_dir(cpu_dir, cpu_id, property)?
         .split_whitespace()
         .map(|x| x.parse().map_err(|_| Error::new(libc::EINVAL)))
-        .collect();
-    res
+        .collect()
 }
 
 /// Returns a list of supported frequencies in kHz for a given logical core.
@@ -655,9 +696,13 @@ pub fn logical_core_frequencies_khz(cpu_id: usize) -> Result<Vec<u32>> {
     parse_sysfs_cpu_info_vec(cpu_id, "cpufreq/scaling_available_frequencies")
 }
 
+/// Queries the property of a specified CPU sysfs node.
 fn parse_sysfs_cpu_info(cpu_id: usize, property: &str) -> Result<u32> {
-    let path = format!("/sys/devices/system/cpu/cpu{cpu_id}/{property}");
-    std::fs::read_to_string(path)?
+    parse_sysfs_cpu_info_in_dir(CPU_DIR, cpu_id, property)
+}
+
+fn parse_sysfs_cpu_info_in_dir(cpu_dir: &str, cpu_id: usize, property: &str) -> Result<u32> {
+    read_sysfs_cpu_info_in_dir(cpu_dir, cpu_id, property)?
         .trim()
         .parse()
         .map_err(|_| Error::new(libc::EINVAL))
@@ -701,6 +746,67 @@ pub fn logical_core_cluster_id(cpu_id: usize) -> Result<u32> {
 /// Returns the maximum frequency (in kHz) of a given logical core.
 pub fn logical_core_max_freq_khz(cpu_id: usize) -> Result<u32> {
     parse_sysfs_cpu_info(cpu_id, "cpufreq/cpuinfo_max_freq")
+}
+
+/// Parses a string of comma separated CPU ranges, e.g. "0-2,4,6-8" into a BTreeSet of CPU IDs.
+fn parse_online_cpu_range(content: &str) -> std::collections::BTreeSet<usize> {
+    let mut cpus = std::collections::BTreeSet::new();
+    for part in content.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((start_str, end_str)) = part.split_once('-') {
+            if let (Ok(start), Ok(end)) = (start_str.parse::<usize>(), end_str.parse::<usize>()) {
+                for i in start..=end {
+                    cpus.insert(i);
+                }
+            }
+        } else if let Ok(cpu) = part.parse::<usize>() {
+            cpus.insert(cpu);
+        }
+    }
+    cpus
+}
+
+/// Returns a bool if the CPU is online. The online status is cached on the first call.
+pub fn is_cpu_online(cpu_id: usize) -> bool {
+    static ONLINE_CPUS: OnceLock<std::collections::BTreeSet<usize>> = OnceLock::new();
+
+    let online_cpus = ONLINE_CPUS.get_or_init(|| {
+        let mut cpus = std::collections::BTreeSet::new();
+        let path = Path::new(CPU_DIR).join("online");
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                cpus = parse_online_cpu_range(&content);
+            }
+            Err(_) => {
+                // If we hit an error trying to access cpuX/online files, assume the CPU is online.
+                // This prevents permission/EACCES errors on individual files from crashing crosvm.
+                if let Ok(total_cores) = crate::number_of_logical_cores() {
+                    for id in 0..total_cores {
+                        match parse_sysfs_cpu_info(id, "online") {
+                            Ok(1) => {
+                                cpus.insert(id);
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                // Assume online on error to avoid crashes.
+                                warn!(
+                                    "Assuming CPU {} is online because we couldn't read the sys file: {}",
+                                    id, e
+                                );
+                                cpus.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cpus
+    });
+
+    online_cpus.contains(&cpu_id)
 }
 
 #[repr(C)]
@@ -757,11 +863,56 @@ pub fn sched_setattr(pid: Pid, attr: &mut sched_attr, flags: u32) -> Result<()> 
 
 #[cfg(test)]
 mod tests {
+    use std::fs::create_dir_all;
+    use std::fs::File;
     use std::io::Write;
     use std::os::fd::AsRawFd;
 
+    use tempfile::TempDir;
+
     use super::*;
     use crate::unix::add_fd_flags;
+
+    fn create_temp_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            create_dir_all(parent).unwrap();
+        }
+        let mut file = File::create(path).unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn test_parse_online_cpu_range() {
+        let set = parse_online_cpu_range("0-3,5-7");
+        assert_eq!(set.len(), 7);
+        assert!(set.contains(&0));
+        assert!(set.contains(&1));
+        assert!(set.contains(&2));
+        assert!(set.contains(&3));
+        assert!(!set.contains(&4));
+        assert!(set.contains(&5));
+        assert!(set.contains(&6));
+        assert!(set.contains(&7));
+
+        let set = parse_online_cpu_range("0");
+        assert_eq!(set.len(), 1);
+        assert!(set.contains(&0));
+
+        let set = parse_online_cpu_range("0,2,4");
+        assert_eq!(set.len(), 3);
+        assert!(set.contains(&0));
+        assert!(set.contains(&2));
+        assert!(set.contains(&4));
+
+        let set = parse_online_cpu_range("  0-1,  3  ");
+        assert_eq!(set.len(), 3);
+        assert!(set.contains(&0));
+        assert!(set.contains(&1));
+        assert!(set.contains(&3));
+
+        let set = parse_online_cpu_range("");
+        assert!(set.is_empty());
+    }
 
     #[test]
     fn pipe_size_and_fill() {
@@ -772,5 +923,69 @@ mod tests {
         add_fd_flags(tx.as_raw_fd(), libc::O_NONBLOCK).expect("Failed to set tx non blocking");
         tx.write(&[0u8; 8])
             .expect_err("Write after fill didn't fail");
+    }
+
+    #[test]
+    fn test_parse_sysfs_cpu_info() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cpu_dir = root.join("sys/devices/system/cpu");
+        let cpu = 0;
+        let property = "cpufreq/cpuinfo_max_freq";
+        create_temp_file(
+            &root.join("sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq"),
+            "1000",
+        );
+
+        assert_eq!(
+            parse_sysfs_cpu_info_in_dir(cpu_dir.to_str().unwrap(), cpu, property).unwrap(),
+            1000
+        );
+    }
+
+    #[test]
+    fn test_parse_sysfs_cpu_info_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cpu_dir = root.join("sys/devices/system/cpu");
+        let cpu = 0;
+        let property = "cpufreq/cpuinfo_max_freq";
+        // Not creating the sysinfo file should result in an error trying to read from it.
+
+        let err =
+            parse_sysfs_cpu_info_in_dir(cpu_dir.to_str().unwrap(), cpu, property).unwrap_err();
+        assert_eq!(err, Error::new(libc::ENOENT));
+    }
+
+    #[test]
+    fn test_parse_sysfs_cpu_info_vec() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cpu_dir = root.join("sys/devices/system/cpu");
+        let cpu = 0;
+        let property = "cpufreq/scaling_available_frequencies";
+        create_temp_file(
+            &root.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies"),
+            "1000 2000",
+        );
+
+        assert_eq!(
+            parse_sysfs_cpu_info_vec_in_dir(cpu_dir.to_str().unwrap(), cpu, property).unwrap(),
+            vec![1000, 2000]
+        );
+    }
+
+    #[test]
+    fn test_parse_sysfs_cpu_info_vec_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let cpu_dir = root.join("sys/devices/system/cpu");
+        let cpu = 0;
+        let property = "cpufreq/scaling_available_frequencies";
+        // Not creating the sysinfo file should result in an error trying to read from it.
+
+        let err =
+            parse_sysfs_cpu_info_vec_in_dir(cpu_dir.to_str().unwrap(), cpu, property).unwrap_err();
+        assert_eq!(err, Error::new(libc::ENOENT));
     }
 }

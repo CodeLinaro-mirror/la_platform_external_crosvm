@@ -10,6 +10,7 @@
 
 use std::ffi::c_char;
 
+use crate::gpu_display_android::AHardwareBufferInfo;
 use crate::gpu_display_android::ANativeWindow_Buffer;
 use crate::gpu_display_android::AndroidDisplayContext;
 use crate::gpu_display_android::AndroidDisplaySurface;
@@ -70,9 +71,9 @@ extern "C" fn post_android_surface_buffer(
 
 #[no_mangle]
 extern "C" fn android_display_flip_to(
-    ctx: *mut AndroidDisplayContext,
+    _ctx: *mut AndroidDisplayContext,
     _surface: *mut AndroidDisplaySurface,
-    ahb_addr: usize,
+    _ahb_info: *const AHardwareBufferInfo,
 ) {
     unimplemented!();
 }

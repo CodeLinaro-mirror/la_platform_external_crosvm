@@ -61,8 +61,12 @@ pub enum Error {
     BufferStatusSenderLost(RecvError),
     #[error("Command failed with status {0}")]
     CommandFailed(u32),
+    #[error("Expected {0} controls, received {1}")]
+    ControlsMismatch(u32, u32),
     #[error("Error duplicating file descriptor: {0}")]
     DupError(BaseError),
+    #[error("Duplicated control index: {0} name: '{1}'")]
+    DuplicatedControlId(u32, String),
     #[error("Failed to create Recv event: {0}")]
     EventCreateError(BaseError),
     #[error("Failed to dup Recv event: {0}")]
@@ -135,6 +139,7 @@ pub struct VioSClient {
     jacks: Vec<virtio_snd_jack_info>,
     streams: Vec<virtio_snd_pcm_info>,
     chmaps: Vec<virtio_snd_chmap_info>,
+    controls: Vec<virtio_snd_ctl_info>,
     // The control socket is used from multiple threads to send and wait for a reply, which needs
     // to happen atomically, hence the need for a mutex instead of just sharing clones of the
     // socket.
@@ -150,7 +155,7 @@ pub struct VioSClient {
     tx_subscribers: Arc<Mutex<HashMap<usize, Sender<BufferReleaseMsg>>>>,
     rx_subscribers: Arc<Mutex<HashMap<usize, Sender<BufferReleaseMsg>>>>,
     recv_thread_state: Arc<Mutex<ThreadFlags>>,
-    recv_thread: Mutex<Option<WorkerThread<Result<()>>>>,
+    recv_thread: Mutex<Option<WorkerThread<()>>>,
     // Params are required to be stored for snapshot/restore. On restore, we don't have the params
     // locally available as the VM is started anew, so they need to be restored.
     params: HashMap<u32, virtio_snd_pcm_set_params>,
@@ -162,6 +167,7 @@ pub struct VioSClientSnapshot {
     jacks: Vec<virtio_snd_jack_info>,
     streams: Vec<virtio_snd_pcm_info>,
     chmaps: Vec<virtio_snd_chmap_info>,
+    controls: Vec<virtio_snd_ctl_info>,
     params: HashMap<u32, virtio_snd_pcm_set_params>,
 }
 
@@ -173,22 +179,33 @@ impl VioSClient {
                 .map_err(|e| Error::ServerConnectionError(e, server.as_ref().into()))?,
         )
         .map_err(|e| Error::ServerConnectionError(e, server.as_ref().into()))?;
+
         let mut config: VioSConfig = Default::default();
         const NUM_FDS: usize = 5;
         let (recv_size, mut safe_fds) = client_socket
             .recv_with_fds(config.as_mut_bytes(), NUM_FDS)
             .map_err(Error::ServerError)?;
 
-        if recv_size != std::mem::size_of::<VioSConfig>() {
-            return Err(Error::ProtocolError(
-                ProtocolErrorKind::UnexpectedConfigSize(recv_size),
-            ));
-        }
-
-        if config.version != VIOS_VERSION {
-            return Err(Error::ProtocolError(ProtocolErrorKind::VersionMismatch(
-                config.version,
-            )));
+        match config.version {
+            2 => {
+                if recv_size != VIOS_SIZE_V2 {
+                    return Err(Error::ProtocolError(
+                        ProtocolErrorKind::UnexpectedConfigSize(recv_size),
+                    ));
+                }
+            }
+            3 => {
+                if recv_size != VIOS_SIZE_V3 {
+                    return Err(Error::ProtocolError(
+                        ProtocolErrorKind::UnexpectedConfigSize(recv_size),
+                    ));
+                }
+            }
+            _ => {
+                return Err(Error::ProtocolError(ProtocolErrorKind::VersionMismatch(
+                    config.version,
+                )));
+            }
         }
 
         fn pop<T: FromRawDescriptor>(
@@ -238,6 +255,7 @@ impl VioSClient {
             jacks: Vec::new(),
             streams: Vec::new(),
             chmaps: Vec::new(),
+            controls: Vec::new(),
             control_socket: Mutex::new(client_socket.into_inner()),
             event_socket,
             tx: IoBufferQueue::new(tx_socket, tx_shm_file)?,
@@ -284,6 +302,80 @@ impl VioSClient {
         self.chmaps.get(idx as usize).copied()
     }
 
+    /// Get the number of controls
+    pub fn num_controls(&self) -> u32 {
+        self.config.controls
+    }
+
+    /// Get the configuration information on a control
+    pub fn control_info(&self, idx: u32) -> Option<virtio_snd_ctl_info> {
+        self.controls.get(idx as usize).copied()
+    }
+
+    /// Set the value of a control
+    pub fn set_control(&self, control_id: u32, value: virtio_snd_ctl_value) -> Result<()> {
+        // Define a combined struct locally to ensure atomic transmission
+        #[repr(C)]
+        #[derive(Copy, Clone, Immutable, IntoBytes, KnownLayout)]
+        struct virtio_snd_ctl_set_value {
+            hdr: virtio_snd_ctl_hdr,
+            value: virtio_snd_ctl_value,
+        }
+
+        let control_socket_lock = self.control_socket.lock();
+        send_cmd(
+            &control_socket_lock,
+            virtio_snd_ctl_set_value {
+                hdr: virtio_snd_ctl_hdr {
+                    hdr: virtio_snd_hdr {
+                        code: VIRTIO_SND_R_CTL_WRITE.into(),
+                    },
+                    control_id: control_id.into(),
+                },
+                value,
+            },
+        )
+    }
+
+    /// Get the value of a control
+    pub fn get_control(&self, control_id: u32) -> Result<virtio_snd_ctl_value> {
+        let msg = virtio_snd_ctl_hdr {
+            hdr: virtio_snd_hdr {
+                code: VIRTIO_SND_R_CTL_READ.into(),
+            },
+            control_id: control_id.into(),
+        };
+        let control_socket_lock = self.control_socket.lock();
+        seq_socket_send(&control_socket_lock, msg.as_bytes())?;
+        let reply = control_socket_lock
+            .recv_as_vec()
+            .map_err(Error::ServerIOError)?;
+        let status_size = std::mem::size_of::<virtio_snd_hdr>();
+        let mut status: virtio_snd_hdr = Default::default();
+        if reply.len() < status_size {
+            return Err(Error::ProtocolError(
+                ProtocolErrorKind::UnexpectedMessageSize(status_size, reply.len()),
+            ));
+        }
+        status
+            .as_mut_bytes()
+            .copy_from_slice(&reply[0..status_size]);
+        if status.code.to_native() != VIRTIO_SND_S_OK {
+            return Err(Error::CommandFailed(status.code.to_native()));
+        }
+        if reply.len() != status_size + std::mem::size_of::<virtio_snd_ctl_value>() {
+            return Err(Error::ProtocolError(
+                ProtocolErrorKind::UnexpectedMessageSize(
+                    status_size + std::mem::size_of::<virtio_snd_ctl_value>(),
+                    reply.len(),
+                ),
+            ));
+        }
+        let mut value: virtio_snd_ctl_value = Default::default();
+        value.as_mut_bytes().copy_from_slice(&reply[status_size..]);
+        Ok(value)
+    }
+
     /// Starts the background thread that receives release messages from the server. If the thread
     /// was already started this function does nothing.
     /// This thread must be started prior to attempting any stream IO operation or the calling
@@ -302,18 +394,29 @@ impl VioSClient {
         // The lock on recv_thread was released above to avoid holding more than one lock at a time
         // while duplicating the fds. So we have to check the condition again.
         if opt.is_none() {
-            *opt = Some(spawn_recv_thread(
-                self.tx_subscribers.clone(),
-                self.rx_subscribers.clone(),
-                self.event_notifier
-                    .try_clone()
-                    .map_err(Error::EventDupError)?,
-                self.events.clone(),
-                self.recv_thread_state.clone(),
-                tx_socket,
-                rx_socket,
-                event_socket,
-            ));
+            let tx_subscribers = self.tx_subscribers.clone();
+            let rx_subscribers = self.rx_subscribers.clone();
+            let event_notifier = self
+                .event_notifier
+                .try_clone()
+                .map_err(Error::EventDupError)?;
+            let events = self.events.clone();
+            let recv_thread_state = self.recv_thread_state.clone();
+            *opt = Some(WorkerThread::start("shm_vios", move |kill_event| {
+                if let Err(e) = run_recv_thread(
+                    kill_event,
+                    tx_subscribers,
+                    rx_subscribers,
+                    event_notifier,
+                    events,
+                    recv_thread_state,
+                    tx_socket,
+                    rx_socket,
+                    event_socket,
+                ) {
+                    error!("virtio-snd shm_vios worker failed: {e:#}");
+                }
+            }));
         }
         Ok(())
     }
@@ -321,7 +424,7 @@ impl VioSClient {
     /// Stops the background thread.
     pub fn stop_bg_thread(&self) -> Result<()> {
         if let Some(recv_thread) = self.recv_thread.lock().take() {
-            recv_thread.stop()?;
+            recv_thread.stop();
         }
         Ok(())
     }
@@ -497,6 +600,7 @@ impl VioSClient {
         self.request_and_cache_jacks_info()?;
         self.request_and_cache_streams_info()?;
         self.request_and_cache_chmaps_info()?;
+        self.request_and_cache_controls_info()?;
         Ok(())
     }
 
@@ -529,7 +633,10 @@ impl VioSClient {
         }
         if reply.len() != status_size + count * info_size {
             return Err(Error::ProtocolError(
-                ProtocolErrorKind::UnexpectedMessageSize(count * info_size, reply.len()),
+                ProtocolErrorKind::UnexpectedMessageSize(
+                    status_size + count * info_size,
+                    reply.len(),
+                ),
             ));
         }
         Ok(reply[status_size..]
@@ -565,12 +672,63 @@ impl VioSClient {
         Ok(())
     }
 
+    fn request_and_cache_controls_info(&mut self) -> Result<()> {
+        let num_controls = self.config.controls as usize;
+        if num_controls == 0 {
+            return Ok(());
+        }
+        let raw_controls: Vec<virtio_snd_ctl_info> =
+            self.request_info(VIRTIO_SND_R_CTL_INFO, num_controls)?;
+
+        let mut seen = std::collections::HashSet::new();
+
+        self.controls.clear();
+        for (i, info) in raw_controls.into_iter().enumerate() {
+            let name_bytes = info.name; // Copy name bytes
+            let index = info.index.to_native();
+            let key = (name_bytes, index);
+
+            if seen.contains(&key) {
+                let name = std::str::from_utf8(&info.name)
+                    .unwrap_or("invalid utf8")
+                    .trim_matches(char::from(0));
+                base::error!(
+                    "CTLS: encountered a duplicate vec_idx: {}, index: {}, name: {}",
+                    i,
+                    index,
+                    name
+                );
+                return Err(Error::DuplicatedControlId(index, name.to_owned()));
+            }
+            seen.insert(key);
+            self.controls.push(info);
+            let name = std::str::from_utf8(&info.name)
+                .unwrap_or("invalid utf8")
+                .trim_matches(char::from(0));
+            base::info!(
+                "CTLS: kept vec_idx: {}, index: {}, name: {}",
+                i,
+                index,
+                name
+            );
+        }
+
+        if self.controls.len() != self.config.controls as usize {
+            return Err(Error::ControlsMismatch(
+                self.config.controls,
+                self.controls.len() as u32,
+            ));
+        }
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> VioSClientSnapshot {
         VioSClientSnapshot {
             config: self.config,
             jacks: self.jacks.clone(),
             streams: self.streams.clone(),
             chmaps: self.chmaps.clone(),
+            controls: self.controls.clone(),
             params: self.params.clone(),
         }
     }
@@ -587,6 +745,7 @@ impl VioSClient {
         self.jacks = data.jacks;
         self.streams = data.streams;
         self.chmaps = data.chmaps;
+        self.controls = data.controls;
         self.params = data.params;
         Ok(())
     }
@@ -679,7 +838,8 @@ fn recv_event(socket: &UnixSeqpacket) -> Result<virtio_snd_event> {
     Ok(msg)
 }
 
-fn spawn_recv_thread(
+fn run_recv_thread(
+    kill_event: Event,
     tx_subscribers: Arc<Mutex<HashMap<usize, Sender<BufferReleaseMsg>>>>,
     rx_subscribers: Arc<Mutex<HashMap<usize, Sender<BufferReleaseMsg>>>>,
     event_notifier: Event,
@@ -688,43 +848,41 @@ fn spawn_recv_thread(
     tx_socket: UnixSeqpacket,
     rx_socket: UnixSeqpacket,
     event_socket: UnixSeqpacket,
-) -> WorkerThread<Result<()>> {
-    WorkerThread::start("shm_vios", move |event| {
-        let wait_ctx: WaitContext<Token> = WaitContext::build_with(&[
-            (&tx_socket, Token::TxBufferMsg),
-            (&rx_socket, Token::RxBufferMsg),
-            (&event_socket, Token::EventMsg),
-            (&event, Token::Notification),
-        ])
-        .map_err(Error::WaitContextCreateError)?;
-        let mut running = true;
-        while running {
-            let events = wait_ctx.wait().map_err(Error::WaitError)?;
-            for evt in events {
-                match evt.token {
-                    Token::TxBufferMsg => recv_buffer_status_msg(&tx_socket, &tx_subscribers)?,
-                    Token::RxBufferMsg => recv_buffer_status_msg(&rx_socket, &rx_subscribers)?,
-                    Token::EventMsg => {
-                        let evt = recv_event(&event_socket)?;
-                        let state_cpy = *state.lock();
-                        if state_cpy.reporting_events {
-                            event_queue.lock().push_back(evt);
-                            event_notifier.signal().map_err(Error::EventWriteError)?;
-                        } // else just drop the events
+) -> Result<()> {
+    let wait_ctx: WaitContext<Token> = WaitContext::build_with(&[
+        (&tx_socket, Token::TxBufferMsg),
+        (&rx_socket, Token::RxBufferMsg),
+        (&event_socket, Token::EventMsg),
+        (&kill_event, Token::Notification),
+    ])
+    .map_err(Error::WaitContextCreateError)?;
+    let mut running = true;
+    while running {
+        let events = wait_ctx.wait().map_err(Error::WaitError)?;
+        for evt in events {
+            match evt.token {
+                Token::TxBufferMsg => recv_buffer_status_msg(&tx_socket, &tx_subscribers)?,
+                Token::RxBufferMsg => recv_buffer_status_msg(&rx_socket, &rx_subscribers)?,
+                Token::EventMsg => {
+                    let evt = recv_event(&event_socket)?;
+                    let state_cpy = *state.lock();
+                    if state_cpy.reporting_events {
+                        event_queue.lock().push_back(evt);
+                        event_notifier.signal().map_err(Error::EventWriteError)?;
+                    } // else just drop the events
+                }
+                Token::Notification => {
+                    // Just consume the notification and check for termination on the next
+                    // iteration
+                    if let Err(e) = kill_event.wait() {
+                        error!("Failed to consume notification from recv thread: {:?}", e);
                     }
-                    Token::Notification => {
-                        // Just consume the notification and check for termination on the next
-                        // iteration
-                        if let Err(e) = event.wait() {
-                            error!("Failed to consume notification from recv thread: {:?}", e);
-                        }
-                        running = false;
-                    }
+                    running = false;
                 }
             }
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 fn await_status(promise: Receiver<BufferReleaseMsg>) -> Result<(usize, u32)> {
@@ -869,8 +1027,6 @@ fn seq_socket_send(socket: &UnixSeqpacket, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-const VIOS_VERSION: u32 = 2;
-
 #[repr(C)]
 #[derive(
     Copy,
@@ -887,11 +1043,18 @@ const VIOS_VERSION: u32 = 2;
     Debug,
 )]
 struct VioSConfig {
+    // Fields below belong to version 2
     version: u32,
     jacks: u32,
     streams: u32,
     chmaps: u32,
+
+    // Fields below belong to version 3
+    controls: u32,
 }
+
+const VIOS_SIZE_V2: usize = 4 * std::mem::size_of::<u32>();
+const VIOS_SIZE_V3: usize = std::mem::size_of::<VioSConfig>();
 
 struct BufferReleaseMsg {
     status: u32,

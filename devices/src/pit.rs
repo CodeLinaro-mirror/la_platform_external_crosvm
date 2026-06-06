@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use anyhow::Context;
 use base::error;
 use base::warn;
 use base::Descriptor;
 use base::Error as SysError;
+use base::Event;
 use base::EventToken;
 use base::WaitContext;
 use bit_field::BitField1;
@@ -25,6 +25,8 @@ use hypervisor::PitState;
 use remain::sorted;
 use sync::Mutex;
 use thiserror::Error;
+use vm_control::DeviceId;
+use vm_control::PlatformDeviceId;
 
 cfg_if::cfg_if! {
     if #[cfg(test)] {
@@ -40,9 +42,7 @@ use base::WorkerThread;
 use snapshot::AnySnapshot;
 
 use crate::bus::BusAccessInfo;
-use crate::pci::CrosvmDeviceId;
 use crate::BusDevice;
-use crate::DeviceId;
 use crate::IrqEdgeEvent;
 use crate::Suspendable;
 
@@ -202,7 +202,7 @@ pub struct Pit {
     // Worker thread to update counter 0's state asynchronously. Counter 0 needs to send interrupts
     // when timers expire, so it needs asynchronous updates. All other counters need only update
     // when queried directly by the guest.
-    worker_thread: Option<WorkerThread<PitResult<()>>>,
+    worker_thread: Option<WorkerThread<()>>,
     activated: bool,
 }
 
@@ -212,7 +212,7 @@ impl BusDevice for Pit {
     }
 
     fn device_id(&self) -> DeviceId {
-        CrosvmDeviceId::Pit.into()
+        PlatformDeviceId::Pit.into()
     }
 
     fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
@@ -295,19 +295,9 @@ impl Pit {
     fn start(&mut self) -> PitResult<()> {
         let pit_counter = self.counters[0].clone();
         self.worker_thread = Some(WorkerThread::start("pit counter worker", move |kill_evt| {
-            let timer_descriptor = Descriptor(pit_counter.lock().timer.as_raw_descriptor());
-            let wait_ctx: WaitContext<Token> = WaitContext::build_with(&[
-                (&timer_descriptor, Token::TimerExpire),
-                (&kill_evt, Token::Kill),
-            ])
-            .map_err(PitError::CreateWaitContext)?;
-
-            let mut worker = Worker {
-                pit_counter,
-                wait_ctx,
-            };
-
-            worker.run()
+            if let Err(e) = worker_run(kill_evt, pit_counter) {
+                error!("pit worker failed: {e:#}");
+            }
         }));
         self.activated = true;
         Ok(())
@@ -365,9 +355,7 @@ impl Pit {
 impl Suspendable for Pit {
     fn sleep(&mut self) -> anyhow::Result<()> {
         if let Some(thread) = self.worker_thread.take() {
-            thread
-                .stop()
-                .context("pit worker thread exited with error")?;
+            thread.stop();
         }
         Ok(())
     }
@@ -656,7 +644,7 @@ impl PitCounter {
             Some(CommandMode::CommandInterrupt) => ticks_passed >= count,
             Some(CommandMode::CommandHWOneShot) => ticks_passed < count,
             Some(CommandMode::CommandRateGen) => ticks_passed != 0 && ticks_passed % count == 0,
-            Some(CommandMode::CommandSquareWaveGen) => ticks_passed < (count + 1) / 2,
+            Some(CommandMode::CommandSquareWaveGen) => ticks_passed < count.div_ceil(2),
             Some(CommandMode::CommandSWStrobe) | Some(CommandMode::CommandHWStrobe) => {
                 ticks_passed == count
             }
@@ -893,23 +881,23 @@ impl PitCounter {
     }
 }
 
-struct Worker {
-    pit_counter: Arc<Mutex<PitCounter>>,
-    wait_ctx: WaitContext<Token>,
-}
+fn worker_run(kill_evt: Event, pit_counter: Arc<Mutex<PitCounter>>) -> PitResult<()> {
+    let timer_descriptor = Descriptor(pit_counter.lock().timer.as_raw_descriptor());
+    let wait_ctx: WaitContext<Token> = WaitContext::build_with(&[
+        (&timer_descriptor, Token::TimerExpire),
+        (&kill_evt, Token::Kill),
+    ])
+    .map_err(PitError::CreateWaitContext)?;
 
-impl Worker {
-    fn run(&mut self) -> PitResult<()> {
-        loop {
-            let events = self.wait_ctx.wait().map_err(PitError::WaitError)?;
-            for event in events.iter().filter(|e| e.is_readable) {
-                match event.token {
-                    Token::TimerExpire => {
-                        let mut pit = self.pit_counter.lock();
-                        pit.timer_handler();
-                    }
-                    Token::Kill => return Ok(()),
+    loop {
+        let events = wait_ctx.wait().map_err(PitError::WaitError)?;
+        for event in events.iter().filter(|e| e.is_readable) {
+            match event.token {
+                Token::TimerExpire => {
+                    let mut pit = pit_counter.lock();
+                    pit.timer_handler();
                 }
+                Token::Kill => return Ok(()),
             }
         }
     }
@@ -964,7 +952,7 @@ mod tests {
             0 => PortIOSpace::PortCounter0Data,
             1 => PortIOSpace::PortCounter1Data,
             2 => PortIOSpace::PortCounter2Data,
-            _ => panic!("Invalid counter_idx: {}", counter_idx),
+            _ => panic!("Invalid counter_idx: {counter_idx}"),
         };
         // Write the least, then the most, significant byte.
         if access_mode == CommandAccess::CommandRWLeast
@@ -985,7 +973,7 @@ mod tests {
             0 => PortIOSpace::PortCounter0Data,
             1 => PortIOSpace::PortCounter1Data,
             2 => PortIOSpace::PortCounter2Data,
-            _ => panic!("Invalid counter_idx: {}", counter_idx),
+            _ => panic!("Invalid counter_idx: {counter_idx}"),
         };
         let mut result: u16 = 0;
         if access_mode == CommandAccess::CommandRWLeast

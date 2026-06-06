@@ -21,7 +21,6 @@ rust_proc_macro {
     crate_root: "src/lib.rs",
     edition: "2021",
     rustlibs: [
-        "libproc_macro2",
         "libquote",
         "libsyn",
     ],

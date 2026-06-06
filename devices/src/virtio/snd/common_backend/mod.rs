@@ -208,7 +208,7 @@ pub struct VirtioSnd {
     avail_features: u64,
     acked_features: u64,
     queue_sizes: Box<[u16]>,
-    worker_thread: Option<WorkerThread<Result<WorkerReturn, String>>>,
+    worker_thread: Option<WorkerThread<WorkerReturn>>,
     keep_rds: Vec<Descriptor>,
     streams_state: Option<Vec<StreamInfoSnapshot>>,
     card_index: usize,
@@ -300,6 +300,7 @@ pub fn hardcoded_virtio_snd_config(params: &Parameters) -> virtio_snd_config {
         jacks: 0.into(),
         streams: params.get_total_streams().into(),
         chmaps: (params.num_output_devices * 3 + params.num_input_devices).into(),
+        controls: 0.into(),
     }
 }
 
@@ -493,7 +494,7 @@ impl VirtioDevice for VirtioSnd {
 
     fn reset(&mut self) -> anyhow::Result<()> {
         if let Some(worker_thread) = self.worker_thread.take() {
-            let worker = worker_thread.stop().unwrap();
+            let worker = worker_thread.stop();
             self.control_tube = Some(worker.control_tube);
         }
 
@@ -502,7 +503,7 @@ impl VirtioDevice for VirtioSnd {
 
     fn virtio_sleep(&mut self) -> anyhow::Result<Option<BTreeMap<usize, Queue>>> {
         if let Some(worker_thread) = self.worker_thread.take() {
-            let worker = worker_thread.stop().unwrap();
+            let worker = worker_thread.stop();
             self.control_tube = Some(worker.control_tube);
             self.snd_data = worker.snd_data;
             self.streams_state = Some(worker.streams_state);
@@ -591,7 +592,7 @@ fn run_worker(
     streams_state: Option<Vec<StreamInfoSnapshot>>,
     card_index: usize,
     control_tube: Tube,
-) -> Result<WorkerReturn, String> {
+) -> WorkerReturn {
     let ex = Executor::new().expect("Failed to create an executor");
     let control_tube = AsyncTube::new(&ex, control_tube).expect("failed to create async snd tube");
 
@@ -727,12 +728,12 @@ fn run_worker(
     };
     let queues = vec![ctrl_queue, _event_queue, tx_queue, rx_queue];
 
-    Ok(WorkerReturn {
+    WorkerReturn {
         control_tube: control_tube.into(),
         queues,
         snd_data,
         streams_state,
-    })
+    }
 }
 
 struct WorkerReturn {
@@ -987,24 +988,21 @@ mod tests {
             assert_eq!(
                 pcm_info.hdr.hda_fn_nid.to_native(),
                 expected_hda_fn_nid[i],
-                "pcm_info index {} incorrect hda_fn_nid",
-                i
+                "pcm_info index {i} incorrect hda_fn_nid"
             );
         }
         // First 9 devices must be OUTPUT
         for i in 0..9 {
             assert_eq!(
                 res.snd_data.pcm_info[i].direction, VIRTIO_SND_D_OUTPUT,
-                "pcm_info index {} incorrect direction",
-                i
+                "pcm_info index {i} incorrect direction"
             );
         }
         // Next 4 devices must be INPUT
         for i in 9..13 {
             assert_eq!(
                 res.snd_data.pcm_info[i].direction, VIRTIO_SND_D_INPUT,
-                "pcm_info index {} incorrect direction",
-                i
+                "pcm_info index {i} incorrect direction"
             );
         }
 
@@ -1016,8 +1014,7 @@ mod tests {
             assert_eq!(
                 chmap_info.hdr.hda_fn_nid.to_native(),
                 expected_hda_fn_nid[i],
-                "chmap_info index {} incorrect hda_fn_nid",
-                i
+                "chmap_info index {i} incorrect hda_fn_nid"
             );
         }
     }

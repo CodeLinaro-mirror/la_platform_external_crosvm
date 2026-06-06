@@ -8,6 +8,7 @@ edition = "2021"
 enable_haxm_tests = []
 haxm = []
 whpx = []
+halla = []
 geniezone = []
 gvm = []
 gunyah = []
@@ -17,28 +18,28 @@ noncoherent-dma = []
 anyhow = { workspace = true }
 bit_field = { workspace = true }
 bitflags = "2.2.1"
+cfg-if = { workspace = true }
 cros_fdt = { workspace = true }
 data_model = { workspace = true }
-downcast-rs = "1.2.0"
 enumn = { workspace = true }
 fnv = "1"
 libc = { workspace = true }
+resources = { workspace = true }
 serde = { workspace = true, features = [ "derive" ] }
-serde_json = { workspace = true }
 snapshot = { workspace = true }
 sync = { workspace = true }
 base = { workspace = true }
 vm_memory = { workspace = true }
+zerocopy = { version = "0.8.13", features = ["derive", "alloc"] }
 
 [target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
 kvm_sys = { workspace = true }
 
-[target.'cfg(any(target_arch = "arm", target_arch = "aarch64"))'.dependencies]
+[target.'cfg(target_arch = "aarch64")'.dependencies]
 aarch64_sys_reg = { workspace = true }
 
 [target.'cfg(target_arch = "x86_64")'.dev-dependencies]
 hypervisor_test_macro = { workspace = true }
-zerocopy = { version = "0.8.13", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
 thiserror = { workspace = true }

@@ -3,12 +3,14 @@
 // found in the LICENSE file.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use aarch64_sys_reg::AArch64SysRegId;
 use anyhow::bail;
 use anyhow::Context;
 use base::error;
 use base::Error;
+use base::MappedRegion;
 use base::Result;
 use cros_fdt::Fdt;
 use cros_fdt::FdtNode;
@@ -38,7 +40,7 @@ fn fdt_create_shm_device(
     index: u32,
     guest_addr: GuestAddress,
 ) -> cros_fdt::Result<()> {
-    let shm_name = format!("shm-{:x}", index);
+    let shm_name = format!("shm-{index:x}");
     let shm_node = parent.subnode_mut(&shm_name)?;
     shm_node.set_prop("vdevice-type", "shm")?;
     shm_node.set_prop("peer-default", ())?;
@@ -58,16 +60,12 @@ impl VmAArch64 for GunyahVm {
         &self.gh
     }
 
-    fn load_protected_vm_firmware(
-        &mut self,
-        fw_addr: GuestAddress,
-        fw_max_size: u64,
-    ) -> Result<()> {
+    fn load_protected_vm_firmware(&self, fw_addr: GuestAddress, fw_max_size: u64) -> Result<()> {
         self.set_protected_vm_firmware_ipa(fw_addr, fw_max_size)
     }
 
-    fn create_vcpu(&self, id: usize) -> Result<Box<dyn VcpuAArch64>> {
-        Ok(Box::new(GunyahVm::create_vcpu(self, id)?))
+    fn create_vcpu(&self, id: usize) -> Result<Arc<dyn VcpuAArch64>> {
+        Ok(Arc::new(GunyahVm::create_vcpu(self, id)?))
     }
 
     fn create_fdt(&self, fdt: &mut Fdt, phandles: &BTreeMap<&str, u32>) -> cros_fdt::Result<()> {
@@ -110,10 +108,7 @@ impl VmAArch64 for GunyahVm {
             }
         }
         if size > MAX_VM_SIZE {
-            panic!(
-                "Total memory size {} exceeds maximum allowed size {}",
-                size, MAX_VM_SIZE
-            );
+            panic!("Total memory size {size} exceeds maximum allowed size {MAX_VM_SIZE}");
         }
 
         let interrupts_node = top_node.subnode_mut("interrupts")?;
@@ -121,6 +116,11 @@ impl VmAArch64 for GunyahVm {
 
         let vcpus_node = top_node.subnode_mut("vcpus")?;
         vcpus_node.set_prop("affinity", "proxy")?;
+        // The following properties applies for proxy scheduled vCPUs
+        // and this is not a Qualcomm Trusted VM (vm_id/pas_id not set).
+        if !(self.vm_id.is_some() && self.pas_id.is_some()) && self.vcpu_timer_wakeup_supported() {
+            vcpus_node.set_prop("no-timer-wakeups", ())?;
+        }
 
         let vdev_node = top_node.subnode_mut("vdevices")?;
         vdev_node.set_prop("generate", "/hypervisor")?;
@@ -198,14 +198,12 @@ impl VmAArch64 for GunyahVm {
             // the elf header, Gunyah can find the VM DTBOs.
             // Pass on the primary payload region start address and its size for Qualcomm
             // Trusted VMs.
-            let payload_region = self
-                .guest_mem
-                .regions()
-                .find(|region| region.guest_addr == payload_entry_address)
-                .context("Failed to find payload region")?;
+            if payload_offset != 0 {
+                bail!("QCOM Trusted VM: payload offset {payload_offset} != 0");
+            }
             self.set_vm_auth_type_to_qcom_trusted_vm(
                 payload_entry_address,
-                payload_region.size.try_into().unwrap(),
+                payload_mapping.size().try_into().unwrap(),
             )
             .context("Failed to set VM authentication type")?;
         }

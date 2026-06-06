@@ -24,11 +24,8 @@ pub mod x86 {
     use base::ioctl_ior_nr;
     use base::ioctl_iow_nr;
     use base::ioctl_iowr_nr;
-    use data_model::flexible_array_impl;
 
     pub use crate::bindings::*;
-
-    flexible_array_impl!(kvm_cpuid2, kvm_cpuid_entry2, nent, entries);
 
     pub const KVM_MSR_FILTER_RANGE_MAX_BITS: usize = 0x2000;
     pub const KVM_MSR_FILTER_RANGE_MAX_BYTES: usize = KVM_MSR_FILTER_RANGE_MAX_BITS / 8;
@@ -66,7 +63,7 @@ pub mod x86 {
 #[cfg(target_arch = "x86_64")]
 pub use crate::x86::*;
 
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 pub mod aarch64 {
     pub mod bindings;
     use base::ioctl_ior_nr;
@@ -89,7 +86,7 @@ pub mod aarch64 {
     #[cfg(target_os = "android")]
     ioctl_iowr_nr!(KVM_PVIOMMU_SET_CONFIG, KVMIO, 0x1, kvm_vfio_iommu_config);
 }
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 pub use crate::aarch64::*;
 
 #[cfg(target_arch = "riscv64")]

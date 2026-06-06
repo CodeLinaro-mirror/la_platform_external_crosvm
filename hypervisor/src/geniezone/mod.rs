@@ -99,7 +99,6 @@ impl Geniezone {
 impl GeniezoneVm {
     /// Does platform specific initialization for the GeniezoneVm.
     pub fn init_arch(&self, cfg: &Config) -> Result<()> {
-        #[cfg(target_arch = "aarch64")]
         if cfg.mte {
             // SAFETY:
             // Safe because it does not take pointer arguments.
@@ -161,11 +160,7 @@ impl VmAArch64 for GeniezoneVm {
         &self.geniezone
     }
 
-    fn load_protected_vm_firmware(
-        &mut self,
-        fw_addr: GuestAddress,
-        fw_max_size: u64,
-    ) -> Result<()> {
+    fn load_protected_vm_firmware(&self, fw_addr: GuestAddress, fw_max_size: u64) -> Result<()> {
         let size: u64 = self.get_protected_vm_info()?;
         if size == 0 {
             Err(Error::new(EINVAL))
@@ -177,8 +172,8 @@ impl VmAArch64 for GeniezoneVm {
         }
     }
 
-    fn create_vcpu(&self, id: usize) -> Result<Box<dyn VcpuAArch64>> {
-        Ok(Box::new(GeniezoneVm::create_vcpu(self, id)?))
+    fn create_vcpu(&self, id: usize) -> Result<Arc<dyn VcpuAArch64>> {
+        Ok(Arc::new(GeniezoneVm::create_vcpu(self, id)?))
     }
 
     fn create_fdt(&self, _fdt: &mut Fdt, _phandles: &BTreeMap<&str, u32>) -> cros_fdt::Result<()> {
@@ -511,7 +506,7 @@ unsafe fn set_user_memory_region(
 /// * `size` - Number of bytes in the memory region being queried.
 pub fn dirty_log_bitmap_size(size: usize) -> usize {
     let page_size = pagesize();
-    (((size + page_size - 1) / page_size) + 7) / 8
+    size.div_ceil(page_size).div_ceil(8)
 }
 
 pub struct Geniezone {
@@ -581,9 +576,9 @@ pub struct GeniezoneVm {
     geniezone: Geniezone,
     vm: SafeDescriptor,
     guest_mem: GuestMemory,
-    mem_regions: Arc<Mutex<BTreeMap<MemSlot, Box<dyn MappedRegion>>>>,
+    mem_regions: Mutex<BTreeMap<MemSlot, Box<dyn MappedRegion>>>,
     /// A min heap of MemSlot numbers that were used and then removed and can now be re-used
-    mem_slot_gaps: Arc<Mutex<BinaryHeap<Reverse<MemSlot>>>>,
+    mem_slot_gaps: Mutex<BinaryHeap<Reverse<MemSlot>>>,
 }
 
 impl GeniezoneVm {
@@ -627,8 +622,8 @@ impl GeniezoneVm {
             geniezone: geniezone.try_clone()?,
             vm: vm_descriptor,
             guest_mem,
-            mem_regions: Arc::new(Mutex::new(BTreeMap::new())),
-            mem_slot_gaps: Arc::new(Mutex::new(BinaryHeap::new())),
+            mem_regions: Default::default(),
+            mem_slot_gaps: Default::default(),
         };
         vm.init_arch(&cfg)?;
         Ok(vm)
@@ -658,7 +653,6 @@ impl GeniezoneVm {
             .map_err(|_| Error::new(ENOSPC))?;
 
         Ok(GeniezoneVcpu {
-            vm: self.vm.try_clone()?,
             vcpu,
             id,
             run_mmap: Arc::new(run_mmap),
@@ -751,7 +745,7 @@ impl GeniezoneVm {
 
     fn ioeventfd(
         &self,
-        evt: &Event,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
         deassign: bool,
@@ -858,7 +852,7 @@ impl GeniezoneVm {
         }
     }
 
-    fn handle_inflate(&mut self, guest_address: GuestAddress, size: u64) -> Result<()> {
+    fn handle_inflate(&self, guest_address: GuestAddress, size: u64) -> Result<()> {
         match self.guest_mem.remove_range(guest_address, size) {
             Ok(_) => Ok(()),
             Err(vm_memory::Error::MemoryAccess(_, MmapError::SystemCallFailed(e))) => Err(e),
@@ -866,23 +860,13 @@ impl GeniezoneVm {
         }
     }
 
-    fn handle_deflate(&mut self, _guest_address: GuestAddress, _size: u64) -> Result<()> {
+    fn handle_deflate(&self, _guest_address: GuestAddress, _size: u64) -> Result<()> {
         // No-op, when the guest attempts to access the pages again, Linux/GZVM will provide them.
         Ok(())
     }
 }
 
 impl Vm for GeniezoneVm {
-    fn try_clone(&self) -> Result<Self> {
-        Ok(GeniezoneVm {
-            geniezone: self.geniezone.try_clone()?,
-            vm: self.vm.try_clone()?,
-            guest_mem: self.guest_mem.clone(),
-            mem_regions: self.mem_regions.clone(),
-            mem_slot_gaps: self.mem_slot_gaps.clone(),
-        })
-    }
-
     fn try_clone_descriptor(&self) -> Result<SafeDescriptor> {
         error!("try_clone_descriptor hasn't been tested on geniezone, returning -ENOTSUP");
         Err(Error::new(ENOTSUP))
@@ -917,7 +901,7 @@ impl Vm for GeniezoneVm {
     }
 
     fn add_memory_region(
-        &mut self,
+        &self,
         guest_addr: GuestAddress,
         mem: Box<dyn MappedRegion>,
         read_only: bool,
@@ -928,7 +912,7 @@ impl Vm for GeniezoneVm {
         // GZVM require to set the user memory region with page size aligned size. Safe to extend
         // the mem.size() to be page size aligned because the mmap will round up the size to be
         // page size aligned if it is not.
-        let size = (mem.size() as u64 + pgsz - 1) / pgsz * pgsz;
+        let size = (mem.size() as u64).div_ceil(pgsz) * pgsz;
         let end_addr = guest_addr
             .checked_add(size)
             .ok_or_else(|| Error::new(EOVERFLOW))?;
@@ -969,7 +953,7 @@ impl Vm for GeniezoneVm {
         Ok(slot)
     }
 
-    fn msync_memory_region(&mut self, slot: MemSlot, offset: usize, size: usize) -> Result<()> {
+    fn msync_memory_region(&self, slot: MemSlot, offset: usize, size: usize) -> Result<()> {
         let mut regions = self.mem_regions.lock();
         let mem = regions.get_mut(&slot).ok_or_else(|| Error::new(ENOENT))?;
 
@@ -982,7 +966,7 @@ impl Vm for GeniezoneVm {
     }
 
     fn madvise_pageout_memory_region(
-        &mut self,
+        &self,
         _slot: MemSlot,
         _offset: usize,
         _size: usize,
@@ -991,7 +975,7 @@ impl Vm for GeniezoneVm {
     }
 
     fn madvise_remove_memory_region(
-        &mut self,
+        &self,
         _slot: MemSlot,
         _offset: usize,
         _size: usize,
@@ -999,7 +983,7 @@ impl Vm for GeniezoneVm {
         Err(Error::new(ENOTSUP))
     }
 
-    fn remove_memory_region(&mut self, slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
+    fn remove_memory_region(&self, slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
         let mut regions = self.mem_regions.lock();
         if !regions.contains_key(&slot) {
             return Err(Error::new(ENOENT));
@@ -1024,8 +1008,8 @@ impl Vm for GeniezoneVm {
     }
 
     fn register_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()> {
@@ -1033,8 +1017,8 @@ impl Vm for GeniezoneVm {
     }
 
     fn unregister_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()> {
@@ -1046,6 +1030,10 @@ impl Vm for GeniezoneVm {
         Ok(())
     }
 
+    fn enable_hypercalls(&self, _nr: u64, _count: usize) -> Result<()> {
+        Err(Error::new(ENOTSUP))
+    }
+
     fn get_pvclock(&self) -> Result<ClockState> {
         self.get_pvclock_arch()
     }
@@ -1055,7 +1043,7 @@ impl Vm for GeniezoneVm {
     }
 
     fn add_fd_mapping(
-        &mut self,
+        &self,
         slot: u32,
         offset: usize,
         size: usize,
@@ -1073,7 +1061,7 @@ impl Vm for GeniezoneVm {
         }
     }
 
-    fn remove_mapping(&mut self, slot: u32, offset: usize, size: usize) -> Result<()> {
+    fn remove_mapping(&self, slot: u32, offset: usize, size: usize) -> Result<()> {
         let mut regions = self.mem_regions.lock();
         let region = regions.get_mut(&slot).ok_or_else(|| Error::new(EINVAL))?;
 
@@ -1084,7 +1072,7 @@ impl Vm for GeniezoneVm {
         }
     }
 
-    fn handle_balloon_event(&mut self, event: BalloonEvent) -> Result<()> {
+    fn handle_balloon_event(&self, event: BalloonEvent) -> Result<()> {
         match event {
             BalloonEvent::Inflate(m) => self.handle_inflate(m.guest_address, m.size),
             BalloonEvent::Deflate(m) => self.handle_deflate(m.guest_address, m.size),
@@ -1116,29 +1104,12 @@ impl VcpuSignalHandleInner for GeniezoneVcpuSignalHandle {
 
 /// A wrapper around using a Geniezone Vcpu.
 pub struct GeniezoneVcpu {
-    vm: SafeDescriptor,
     vcpu: SafeDescriptor,
     id: usize,
     run_mmap: Arc<MemoryMapping>,
 }
 
 impl Vcpu for GeniezoneVcpu {
-    fn try_clone(&self) -> Result<Self> {
-        let vm = self.vm.try_clone()?;
-        let vcpu = self.vcpu.try_clone()?;
-
-        Ok(GeniezoneVcpu {
-            vm,
-            vcpu,
-            id: self.id,
-            run_mmap: self.run_mmap.clone(),
-        })
-    }
-
-    fn as_vcpu(&self) -> &dyn Vcpu {
-        self
-    }
-
     fn id(&self) -> usize {
         self.id
     }
@@ -1170,7 +1141,7 @@ impl Vcpu for GeniezoneVcpu {
     #[allow(clippy::cast_ptr_alignment)]
     // The pointer is page aligned so casting to a different type is well defined, hence the clippy
     // allow attribute.
-    fn run(&mut self) -> Result<VcpuExit> {
+    fn run(&self) -> Result<VcpuExit> {
         // SAFETY:
         // Safe because we know that our file is a VCPU fd and we verify the return result.
         let ret = unsafe { ioctl_with_val(self, GZVM_RUN, self.run_mmap.as_ptr() as u64) };
@@ -1220,7 +1191,7 @@ impl Vcpu for GeniezoneVcpu {
             GZVM_EXIT_INTERNAL_ERROR => Ok(VcpuExit::InternalError),
             GZVM_EXIT_SHUTDOWN => Ok(VcpuExit::Shutdown(Ok(()))),
             GZVM_EXIT_UNKNOWN => panic!("unknown gzvm exit reason\n"),
-            r => panic!("unknown gzvm exit reason: {}", r),
+            r => panic!("unknown gzvm exit reason: {r}"),
         }
     }
 

@@ -3,16 +3,17 @@
 // found in the LICENSE file.
 
 //! A crate for abstracting the underlying kernel hypervisor used in crosvm.
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+
+#[cfg(target_arch = "aarch64")]
 pub mod aarch64;
 pub mod caps;
-
-#[cfg(all(
-    unix,
-    any(target_arch = "arm", target_arch = "aarch64"),
-    feature = "gunyah"
-))]
+#[cfg(all(unix, target_arch = "aarch64", feature = "geniezone"))]
+pub mod geniezone;
+#[cfg(all(unix, target_arch = "aarch64", feature = "gunyah"))]
 pub mod gunyah;
+#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64", feature = "halla"))]
+pub mod halla;
 #[cfg(all(windows, feature = "haxm"))]
 pub mod haxm;
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -23,10 +24,6 @@ pub mod riscv64;
 pub mod whpx;
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
-
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-#[cfg(all(unix, feature = "geniezone"))]
-pub mod geniezone;
 
 use base::AsRawDescriptor;
 use base::Event;
@@ -39,13 +36,35 @@ use serde::Serialize;
 use vm_memory::GuestAddress;
 use vm_memory::GuestMemory;
 
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 pub use crate::aarch64::*;
 pub use crate::caps::*;
 #[cfg(target_arch = "riscv64")]
 pub use crate::riscv64::*;
 #[cfg(target_arch = "x86_64")]
 pub use crate::x86_64::*;
+
+cfg_if::cfg_if! {
+    if #[cfg(target_arch = "aarch64")] {
+        pub use CpuConfigAArch64 as CpuConfigArch;
+        pub use Hypervisor as HypervisorArch;
+        pub use VcpuAArch64 as VcpuArch;
+        pub use VcpuInitAArch64 as VcpuInitArch;
+        pub use VmAArch64 as VmArch;
+    } else if #[cfg(target_arch = "riscv64")] {
+        pub use CpuConfigRiscv64 as CpuConfigArch;
+        pub use Hypervisor as HypervisorArch;
+        pub use VcpuInitRiscv64 as VcpuInitArch;
+        pub use VcpuRiscv64 as VcpuArch;
+        pub use VmRiscv64 as VmArch;
+    } else if #[cfg(target_arch = "x86_64")] {
+        pub use CpuConfigX86_64 as CpuConfigArch;
+        pub use HypervisorX86_64 as HypervisorArch;
+        pub use VcpuInitX86_64 as VcpuInitArch;
+        pub use VcpuX86_64 as VcpuArch;
+        pub use VmX86_64 as VmArch;
+    }
+}
 
 /// An index in the list of guest-mapped memory regions.
 pub type MemSlot = u32;
@@ -102,6 +121,7 @@ pub enum BalloonEvent {
 pub enum HypervisorKind {
     Geniezone,
     Gunyah,
+    Halla,
     Kvm,
     Haxm,
     Whpx,
@@ -119,12 +139,7 @@ pub trait Hypervisor: Send {
 }
 
 /// A wrapper for using a VM and getting/setting its state.
-pub trait Vm: Send {
-    /// Makes a shallow clone of this `Vm`.
-    fn try_clone(&self) -> Result<Self>
-    where
-        Self: Sized;
-
+pub trait Vm: Send + Sync {
     /// Makes a shallow clone of the fd of this `Vm`.
     fn try_clone_descriptor(&self) -> Result<SafeDescriptor>;
 
@@ -170,7 +185,7 @@ pub trait Vm: Send {
     /// access. Setting this attribute would allow hypervisor to adjust guest mem control to ensure
     /// synchronized guest access in noncoherent DMA case.
     fn add_memory_region(
-        &mut self,
+        &self,
         guest_addr: GuestAddress,
         mem_region: Box<dyn MappedRegion>,
         read_only: bool,
@@ -180,14 +195,14 @@ pub trait Vm: Send {
 
     /// Does a synchronous msync of the memory mapped at `slot`, syncing `size` bytes starting at
     /// `offset` from the start of the region.  `offset` must be page aligned.
-    fn msync_memory_region(&mut self, slot: MemSlot, offset: usize, size: usize) -> Result<()>;
+    fn msync_memory_region(&self, slot: MemSlot, offset: usize, size: usize) -> Result<()>;
 
     /// Gives a MADV_PAGEOUT advice to the memory region mapped at `slot`, with the address range
     /// starting at `offset` from the start of the region, and with size `size`. `offset`
     /// must be page aligned.
     #[cfg(any(target_os = "android", target_os = "linux"))]
     fn madvise_pageout_memory_region(
-        &mut self,
+        &self,
         slot: MemSlot,
         offset: usize,
         size: usize,
@@ -197,15 +212,11 @@ pub trait Vm: Send {
     /// starting at `offset` from the start of the region, and with size `size`. `offset`
     /// must be page aligned.
     #[cfg(any(target_os = "android", target_os = "linux"))]
-    fn madvise_remove_memory_region(
-        &mut self,
-        slot: MemSlot,
-        offset: usize,
-        size: usize,
-    ) -> Result<()>;
+    fn madvise_remove_memory_region(&self, slot: MemSlot, offset: usize, size: usize)
+        -> Result<()>;
 
     /// Removes and drops the `UserMemoryRegion` that was previously added at the given slot.
-    fn remove_memory_region(&mut self, slot: MemSlot) -> Result<Box<dyn MappedRegion>>;
+    fn remove_memory_region(&self, slot: MemSlot) -> Result<Box<dyn MappedRegion>>;
 
     /// Creates an emulated device.
     fn create_device(&self, kind: DeviceKind) -> Result<SafeDescriptor>;
@@ -227,8 +238,8 @@ pub trait Vm: Send {
     /// In all cases where `evt` is signaled, the ordinary vmexit to userspace that would be
     /// triggered is prevented.
     fn register_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()>;
@@ -238,8 +249,8 @@ pub trait Vm: Send {
     /// The `evt`, `addr`, and `datamatch` set must be the same as the ones passed into
     /// `register_ioevent`.
     fn unregister_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()>;
@@ -269,7 +280,7 @@ pub trait Vm: Send {
     /// * `fd_offset` - Offset in bytes from the beginning of `fd` to start the mmap.
     /// * `prot` - Protection (e.g. readable/writable) of the memory region.
     fn add_fd_mapping(
-        &mut self,
+        &self,
         slot: u32,
         offset: usize,
         size: usize,
@@ -279,10 +290,18 @@ pub trait Vm: Send {
     ) -> Result<()>;
 
     /// Remove `size`-byte mapping starting at `offset`.
-    fn remove_mapping(&mut self, slot: u32, offset: usize, size: usize) -> Result<()>;
+    fn remove_mapping(&self, slot: u32, offset: usize, size: usize) -> Result<()>;
 
     /// Events from virtio-balloon that affect the state for guest memory and host memory.
-    fn handle_balloon_event(&mut self, event: BalloonEvent) -> Result<()>;
+    fn handle_balloon_event(&self, event: BalloonEvent) -> Result<()>;
+
+    /// Registers with the hypervisor for CrosVM to handle any guest hypercall in the range.
+    fn enable_hypercalls(&self, nr: u64, count: usize) -> Result<()>;
+
+    /// Registers with the hypervisor for CrosVM to handle the guest hypercall.
+    fn enable_hypercall(&self, nr: u64) -> Result<()> {
+        self.enable_hypercalls(nr, 1)
+    }
 }
 
 /// Operation for Io and Mmio
@@ -302,6 +321,45 @@ pub enum IoOperation<'a> {
 pub struct IoParams<'a> {
     pub address: u64,
     pub operation: IoOperation<'a>,
+}
+
+/// Architecture-agnostic wrapper for any hypercall ABI between CrosVM and the guest.
+#[derive(Debug)]
+pub struct HypercallAbi {
+    hypercall_id: usize,
+    args: Vec<usize>,
+    res: Vec<usize>,
+}
+
+impl HypercallAbi {
+    /// Creates a new `HypercallAbi` instance, with the default error result.
+    pub fn new(hypercall_id: usize, args: &[usize], default_res: &[usize]) -> Self {
+        Self {
+            hypercall_id,
+            args: args.to_owned(),
+            res: default_res.to_owned(),
+        }
+    }
+
+    /// Returns the hypercall unique identifier, for routing.
+    pub fn hypercall_id(&self) -> usize {
+        self.hypercall_id
+    }
+
+    /// Returns the n-th guest-provided architecture-specific arguments.
+    pub fn get_argument(&self, n: usize) -> Option<&usize> {
+        self.args.get(n)
+    }
+
+    /// Returns the architecture-specific results for the guest, if set.
+    pub fn get_results(&self) -> &[usize] {
+        self.res.as_slice()
+    }
+
+    /// Sets the architecture-specific results for the guest.
+    pub fn set_results(&mut self, res: &[usize]) {
+        self.res = res.to_owned()
+    }
 }
 
 /// Handle to a virtual CPU that may be used to request a VM exit from within a signal handler.
@@ -336,17 +394,9 @@ pub(crate) trait VcpuSignalHandleInner {
 
 /// A virtual CPU holding a virtualized hardware thread's state, such as registers and interrupt
 /// state, which may be used to execute virtual machines.
-pub trait Vcpu: downcast_rs::DowncastSync {
-    /// Makes a shallow clone of this `Vcpu`.
-    fn try_clone(&self) -> Result<Self>
-    where
-        Self: Sized;
-
-    /// Casts this architecture specific trait object to the base trait object `Vcpu`.
-    fn as_vcpu(&self) -> &dyn Vcpu;
-
+pub trait Vcpu: std::any::Any + Send + Sync {
     /// Runs the VCPU until it exits, returning the reason for the exit.
-    fn run(&mut self) -> Result<VcpuExit>;
+    fn run(&self) -> Result<VcpuExit>;
 
     /// Returns the vcpu id.
     fn id(&self) -> usize;
@@ -379,6 +429,17 @@ pub trait Vcpu: downcast_rs::DowncastSync {
     /// the return data in the vcpu so that the vcpu can resume running.
     fn handle_io(&self, handle_fn: &mut dyn FnMut(IoParams)) -> Result<()>;
 
+    /// Handles an incoming hypercall from the guest.
+    fn handle_hypercall(
+        &self,
+        _handle_fn: &mut dyn FnMut(&mut HypercallAbi) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "handle_hypercall not implemented for {}",
+            std::any::type_name::<Self>(),
+        )
+    }
+
     /// Signals to the hypervisor that this Vcpu is being paused by userspace.
     fn on_suspend(&self) -> Result<()>;
 
@@ -391,8 +452,6 @@ pub trait Vcpu: downcast_rs::DowncastSync {
     /// allocated as the kernel expects, and that mutable pointers are owned.
     unsafe fn enable_raw_capability(&self, cap: u32, args: &[u64; 4]) -> Result<()>;
 }
-
-downcast_rs::impl_downcast!(sync Vcpu);
 
 /// An address either in programmable I/O space or in memory mapped I/O space.
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, std::hash::Hash)]
@@ -517,11 +576,14 @@ pub enum DeviceKind {
     /// VFIO device for direct access to devices from userspace
     Vfio,
     /// ARM virtual general interrupt controller v2
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     ArmVgicV2,
     /// ARM virtual general interrupt controller v3
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     ArmVgicV3,
+    /// ARM virtual interrupt translation service
+    #[cfg(target_arch = "aarch64")]
+    ArmVgicIts,
     /// RiscV AIA in-kernel emulation
     #[cfg(target_arch = "riscv64")]
     RiscvAia,
@@ -542,8 +604,16 @@ pub enum IrqSourceChip {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IrqSource {
-    Irqchip { chip: IrqSourceChip, pin: u32 },
-    Msi { address: u64, data: u32 },
+    Irqchip {
+        chip: IrqSourceChip,
+        pin: u32,
+    },
+    Msi {
+        address: u64,
+        data: u32,
+        #[cfg(target_arch = "aarch64")]
+        pci_address: resources::PciAddress,
+    },
 }
 
 /// A single route for an IRQ.
@@ -631,6 +701,7 @@ pub struct Config {
     pub protection_type: ProtectionType,
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
     pub ffa: bool,
+    pub force_disable_readonly_mem: bool,
 }
 
 impl Default for Config {
@@ -641,6 +712,7 @@ impl Default for Config {
             protection_type: ProtectionType::Unprotected,
             #[cfg(all(target_os = "android", target_arch = "aarch64"))]
             ffa: false,
+            force_disable_readonly_mem: false,
         }
     }
 }

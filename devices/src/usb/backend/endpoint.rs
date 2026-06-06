@@ -70,7 +70,7 @@ impl UsbEndpoint {
         self.endpoint_number | ((self.direction as u8) << ENDPOINT_DIRECTION_OFFSET)
     }
 
-    /// Returns true is this endpoint matches number and direction.
+    /// Returns true if this endpoint matches number and direction.
     pub fn match_ep(&self, endpoint_number: u8, dir: TransferDirection) -> bool {
         let self_dir = match self.direction {
             EndpointDirection::HostToDevice => TransferDirection::Out,
@@ -80,16 +80,27 @@ impl UsbEndpoint {
     }
 
     /// Handle a xhci transfer.
+    // This function should return an error only when we want to remove the ring handler from the
+    // event loop. For any error that might originate from the guest driver, it should report an
+    // error to the guest and return Ok.
     pub fn handle_transfer(
         &self,
         device: &mut BackendDeviceType,
         transfer: XhciTransfer,
     ) -> Result<()> {
-        let buffer = match transfer
-            .get_transfer_type()
-            .map_err(Error::GetXhciTransferType)?
-        {
-            XhciTransferType::Normal => transfer.create_buffer().map_err(Error::CreateBuffer)?,
+        let transfer_type = match transfer.get_transfer_type() {
+            Ok(ty) => ty,
+            Err(e) => {
+                error!("failed to get transfer type: {}", e);
+                return transfer
+                    .on_transfer_complete(&TransferStatus::Error, 0)
+                    .map_err(Error::TransferComplete);
+            }
+        };
+        let buffer = match transfer_type {
+            XhciTransferType::Normal | XhciTransferType::Isochronous => {
+                transfer.create_buffer().map_err(Error::CreateBuffer)?
+            }
             XhciTransferType::Noop => {
                 return transfer
                     .on_transfer_complete(&TransferStatus::Completed, 0)
@@ -109,6 +120,9 @@ impl UsbEndpoint {
             }
             EndpointType::Interrupt => {
                 self.handle_interrupt_transfer(device, transfer, buffer)?;
+            }
+            EndpointType::Isochronous => {
+                self.handle_isochronous_transfer(device, transfer, buffer)?;
             }
             _ => {
                 return transfer
@@ -172,6 +186,28 @@ impl UsbEndpoint {
         self.do_handle_transfer(device, xhci_transfer, usb_transfer, buffer)
     }
 
+    fn handle_isochronous_transfer(
+        &self,
+        device: &mut BackendDeviceType,
+        xhci_transfer: XhciTransfer,
+        buffer: ScatterGatherBuffer,
+    ) -> Result<()> {
+        // We do not support OUT transfer yet.
+        if self.direction == EndpointDirection::HostToDevice {
+            return xhci_transfer
+                .on_transfer_complete(&TransferStatus::Error, 0)
+                .map_err(Error::TransferComplete);
+        }
+
+        let max_payload = xhci_transfer
+            .get_max_payload()
+            .map_err(Error::TransferGetMaxPayload)?;
+        let transfer_buffer = self.get_transfer_buffer(&buffer, device)?;
+        let usb_transfer =
+            device.build_isochronous_transfer(self.ep_addr(), transfer_buffer, max_payload)?;
+        self.do_handle_transfer(device, xhci_transfer, usb_transfer, buffer)
+    }
+
     fn do_handle_transfer(
         &self,
         device: &mut BackendDeviceType,
@@ -190,8 +226,8 @@ impl UsbEndpoint {
                     buffer.len()
                 );
                 let callback = move |t: BackendTransferType| {
-                    update_transfer_state(&xhci_transfer, t.status())?;
-                    let state = xhci_transfer.state().lock();
+                    let mut state = xhci_transfer.state().lock();
+                    update_transfer_state(&mut state, t.status())?;
                     match *state {
                         XhciTransferState::Cancelled => {
                             debug!("Xhci transfer has been cancelled");
@@ -238,8 +274,8 @@ impl UsbEndpoint {
                 );
                 let _addr = self.ep_addr();
                 let callback = move |t: BackendTransferType| {
-                    update_transfer_state(&xhci_transfer, t.status())?;
-                    let state = xhci_transfer.state().lock();
+                    let mut state = xhci_transfer.state().lock();
+                    update_transfer_state(&mut state, t.status())?;
                     match *state {
                         XhciTransferState::Cancelled => {
                             debug!("Xhci transfer has been cancelled");

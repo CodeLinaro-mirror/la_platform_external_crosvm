@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::convert::TryInto;
 use std::ffi::CString;
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 use std::fs::create_dir_all;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -42,9 +42,9 @@ use std::mem;
 use std::ops::RangeInclusive;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 use std::path::PathBuf;
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 use std::process;
 #[cfg(feature = "registered_events")]
 use std::rc::Rc;
@@ -53,7 +53,7 @@ use std::sync::Arc;
 use std::sync::Barrier;
 use std::thread::JoinHandle;
 
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 use aarch64::AArch64 as Arch;
 use acpi_tables::sdt::SDT;
 use anyhow::anyhow;
@@ -65,11 +65,11 @@ use arch::IrqChipArch;
 use arch::LinuxArch;
 use arch::RunnableLinuxVm;
 use arch::VcpuAffinity;
-use arch::VcpuArch;
 use arch::VirtioDeviceStub;
 use arch::VmArch;
 use arch::VmComponents;
 use arch::VmImage;
+use arch::DEFAULT_CPU_CAPACITY;
 use argh::FromArgs;
 use base::ReadNotifier;
 #[cfg(feature = "balloon")]
@@ -93,8 +93,8 @@ use devices::virtio::gpu::EventDevice;
 #[cfg(target_arch = "x86_64")]
 use devices::virtio::memory_mapper::MemoryMapper;
 use devices::virtio::memory_mapper::MemoryMapperTrait;
-use devices::virtio::vhost::user::VhostUserConnectionTrait;
-use devices::virtio::vhost::user::VhostUserListener;
+use devices::virtio::vhost_user_backend::VhostUserConnectionTrait;
+use devices::virtio::vhost_user_backend::VhostUserListener;
 #[cfg(feature = "balloon")]
 use devices::virtio::BalloonFeatures;
 #[cfg(feature = "pci-hotplug")]
@@ -210,15 +210,17 @@ use crate::crosvm::sys::config::SharedDirKind;
 use crate::crosvm::sys::platform::vcpu::VcpuPidTid;
 
 const KVM_PATH: &str = "/dev/kvm";
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-#[cfg(feature = "geniezone")]
+#[cfg(all(target_arch = "aarch64", feature = "geniezone"))]
 const GENIEZONE_PATH: &str = "/dev/gzvm";
-#[cfg(all(any(target_arch = "arm", target_arch = "aarch64"), feature = "gunyah"))]
+#[cfg(all(target_arch = "aarch64", feature = "gunyah"))]
 static GUNYAH_PATH: &str = "/dev/gunyah";
+#[cfg(target_arch = "aarch64")]
+#[cfg(feature = "halla")]
+const HALLA_PATH: &str = "/dev/halla";
 
 fn create_virtio_devices(
     cfg: &Config,
-    vm: &mut impl VmArch,
+    vm: &dyn VmArch,
     resources: &mut SystemAllocator,
     add_control_tube: &mut impl FnMut(AnyControlTube),
     #[cfg_attr(not(feature = "gpu"), allow(unused_variables))] vm_evt_wrtube: &SendTube,
@@ -449,7 +451,7 @@ fn create_virtio_devices(
     }
 
     if cfg.rng {
-        devs.push(create_rng_device(
+        devs.push(create_virtio_rng_device(
             cfg.protection_type,
             cfg.jail_config.as_ref(),
         )?);
@@ -831,7 +833,7 @@ fn create_virtio_devices(
         );
     }
 
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     {
         if cfg.vhost_scmi {
             devs.push(create_vhost_scmi_device(
@@ -899,6 +901,7 @@ fn create_virtio_devices(
             cfg.protection_type,
             opt,
             cfg.vhost_user_connect_timeout_ms,
+            vm_evt_wrtube.try_clone()?,
         )?);
     }
 
@@ -907,7 +910,7 @@ fn create_virtio_devices(
 
 fn create_devices(
     cfg: &Config,
-    vm: &mut impl VmArch,
+    vm: &dyn VmArch,
     resources: &mut SystemAllocator,
     add_control_tube: &mut impl FnMut(AnyControlTube),
     vm_evt_wrtube: &SendTube,
@@ -1133,7 +1136,7 @@ fn create_devices(
 
 fn create_mmio_file_backed_mappings(
     cfg: &Config,
-    vm: &mut impl Vm,
+    vm: &dyn Vm,
     resources: &mut SystemAllocator,
 ) -> Result<()> {
     for mapping in &cfg.file_backed_mappings_mmio {
@@ -1191,9 +1194,7 @@ struct HotPlugStub {
     hotplug_buses: BTreeMap<u8, Arc<Mutex<dyn HotPlugBus>>>,
     /// Bus ranges of devices for virtio-iommu.
     iommu_bus_ranges: Vec<RangeInclusive<u32>>,
-    /// Map from gpe index to GpeNotify devices.
-    gpe_notify_devs: BTreeMap<u32, Arc<Mutex<dyn GpeNotify>>>,
-    /// Map from bus index to GpeNotify devices.
+    /// Map from bus index to PmeNotify devices.
     pme_notify_devs: BTreeMap<u8, Arc<Mutex<dyn PmeNotify>>>,
 }
 
@@ -1204,7 +1205,6 @@ impl HotPlugStub {
         Self {
             hotplug_buses: BTreeMap::new(),
             iommu_bus_ranges: Vec::new(),
-            gpe_notify_devs: BTreeMap::new(),
             pme_notify_devs: BTreeMap::new(),
         }
     }
@@ -1281,6 +1281,73 @@ fn create_pure_virtual_pcie_root_port(
     Ok(hp_stub)
 }
 
+/// For `vcpu_id`, return the pcpu that it's affined to. It's considered the "representative"
+/// pcpu since there could be multiple pcpu's affined to a single vcpu, so arbitrarily return the
+/// first pcpu we see. This "shouldn't" be an issue since ideally all the affined pcpu's have the
+/// same capacity, frequency, etc.
+fn get_representative_pcpu(vcpu_id: usize, vcpu_affinity: &Option<VcpuAffinity>) -> usize {
+    match vcpu_affinity {
+        // Default to pcpu 0 to preserve the intent to map all vcpu's to the same cluster of pcpu's.
+        Some(VcpuAffinity::Global(s)) => s.iter().next().copied().unwrap_or(0),
+        Some(VcpuAffinity::PerVcpu(m)) => match m.get(&vcpu_id) {
+            Some(s) => s.iter().next().copied().unwrap_or(vcpu_id),
+            None => vcpu_id,
+        },
+        None => vcpu_id,
+    }
+}
+
+/// Given `vcpu_affinity` (vcpu->pcpu mapping) and `host_capacity` (pcpu->pcpu capacity mapping),
+/// return a mapping of vcpu->pcpu's capacity.
+fn map_vcpu_capacity(
+    vcpu_count: usize,
+    vcpu_affinity: &Option<VcpuAffinity>,
+    host_capacity: &BTreeMap<usize, u32>,
+) -> anyhow::Result<BTreeMap<usize, u32>> {
+    let mut mapped_capacity = BTreeMap::new();
+    for vcpu_id in 0..vcpu_count {
+        let pcpu_id = get_representative_pcpu(vcpu_id, vcpu_affinity);
+        let capacity = host_capacity
+            .get(&pcpu_id)
+            .copied()
+            .unwrap_or(DEFAULT_CPU_CAPACITY);
+        mapped_capacity.insert(vcpu_id, capacity);
+    }
+    Ok(mapped_capacity)
+}
+
+/// Given `vcpu_affinity` (vcpu->pcpu mapping) and `host_clusters` (cluster->pcpu mapping),
+/// return a mapping of cluster->vcpu mapping.
+fn map_vcpu_clusters(
+    vcpu_count: usize,
+    vcpu_affinity: &Option<VcpuAffinity>,
+    host_clusters: Vec<arch::CpuSet>,
+) -> anyhow::Result<Vec<arch::CpuSet>> {
+    let mut pcpu_to_cluster = std::collections::BTreeMap::new();
+    for (cluster_idx, cluster) in host_clusters.iter().enumerate() {
+        for pcpu_id in cluster.iter() {
+            pcpu_to_cluster.insert(*pcpu_id, cluster_idx);
+        }
+    }
+
+    let mut vcpu_clusters_sets: Vec<std::collections::BTreeSet<usize>> =
+        vec![std::collections::BTreeSet::new(); host_clusters.len()];
+
+    for vcpu_id in 0..vcpu_count {
+        let pcpu_id = get_representative_pcpu(vcpu_id, vcpu_affinity);
+
+        if let Some(&cluster_idx) = pcpu_to_cluster.get(&pcpu_id) {
+            vcpu_clusters_sets[cluster_idx].insert(vcpu_id);
+        }
+    }
+
+    Ok(vcpu_clusters_sets
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(arch::CpuSet::new)
+        .collect())
+}
+
 fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
     let initrd_image = if let Some(initrd_path) = &cfg.initrd_path {
         Some(
@@ -1341,46 +1408,58 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
         (None, 0)
     };
 
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-    let mut cpu_frequencies = BTreeMap::new();
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    // Maps vcpu -> the corresponding vcpu's frequency.
+    #[allow(unused_mut)]
+    let mut vcpu_frequencies: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    #[cfg(target_arch = "aarch64")]
     let mut normalized_cpu_ipc_ratios = BTreeMap::new();
 
     // if --enable-fw-cfg or --fw-cfg was given, we want to enable fw_cfg
     let fw_cfg_enable = cfg.enable_fw_cfg || !cfg.fw_cfg_parameters.is_empty();
-    let (cpu_clusters, cpu_capacity) = if cfg.host_cpu_topology {
-        (
-            Arch::get_host_cpu_clusters()?,
-            Arch::get_host_cpu_capacity()?,
-        )
+    let (vcpu_clusters, vcpu_capacity) = if cfg.host_cpu_topology {
+        let host_capacity = Arch::get_host_cpu_capacity()?;
+        let mapped_capacity = map_vcpu_capacity(
+            cfg.vcpu_count.unwrap_or(1),
+            &cfg.vcpu_affinity,
+            &host_capacity,
+        )?;
+
+        let host_clusters = Arch::get_host_cpu_clusters()?;
+        let mapped_clusters = map_vcpu_clusters(
+            cfg.vcpu_count.unwrap_or(1),
+            &cfg.vcpu_affinity,
+            host_clusters,
+        )?;
+
+        (mapped_clusters, mapped_capacity)
     } else {
         (cfg.cpu_clusters.clone(), cfg.cpu_capacity.clone())
     };
 
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     let cpu_ipc_ratio = if cfg.host_cpu_topology {
-        &cpu_capacity
+        &vcpu_capacity
     } else {
         &cfg.cpu_ipc_ratio
     };
 
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     let mut vcpu_domain_paths = BTreeMap::new();
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     let mut vcpu_domains = BTreeMap::new();
 
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     if cfg.virt_cpufreq || cfg.virt_cpufreq_v2 {
         if !cfg.cpu_frequencies_khz.is_empty() {
-            cpu_frequencies = cfg.cpu_frequencies_khz.clone();
+            vcpu_frequencies = cfg.cpu_frequencies_khz.clone();
         } else {
             match Arch::get_host_cpu_frequencies_khz() {
                 Ok(host_cpu_frequencies) => {
-                    for cpu_id in 0..cfg.vcpu_count.unwrap_or(1) {
+                    for vcpu_id in 0..cfg.vcpu_count.unwrap_or(1) {
                         let vcpu_affinity = match cfg.vcpu_affinity.clone() {
                             Some(VcpuAffinity::Global(v)) => v,
                             Some(VcpuAffinity::PerVcpu(mut m)) => {
-                                m.remove(&cpu_id).unwrap_or_default()
+                                m.remove(&vcpu_id).unwrap_or_default()
                             }
                             None => {
                                 panic!("There must be some vcpu_affinity setting with VirtCpufreq enabled!")
@@ -1397,9 +1476,9 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
                                     }
                                 }
                             }
-                            cpu_frequencies.insert(cpu_id, freq_domain.clone());
+                            vcpu_frequencies.insert(vcpu_id, freq_domain.clone());
                         } else {
-                            panic!("No frequency domain for cpu:{}", cpu_id);
+                            panic!("No frequency domain for vcpu:{vcpu_id}");
                         }
                     }
                 }
@@ -1409,21 +1488,26 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
             }
         }
 
-        if !cpu_frequencies.is_empty() {
+        if !vcpu_frequencies.is_empty() {
             let host_max_freqs = Arch::get_host_cpu_max_freq_khz()?;
             // Find the highest maximum frequency over all host CPUs. The guest CPU IPC ratios will
             // be normalized by dividing by this value.
             let host_max_freq = host_max_freqs.values().copied().max().unwrap_or_default();
 
             normalized_cpu_ipc_ratios = normalize_cpu_ipc_ratios(
-                cpu_frequencies.iter().map(|(cpu_id, frequencies)| {
+                vcpu_frequencies.iter().map(|(vcpu_id, frequencies)| {
                     (
-                        *cpu_id,
+                        *vcpu_id,
                         frequencies.iter().copied().max().unwrap_or_default(),
                     )
                 }),
                 host_max_freq,
-                |cpu_id| cpu_ipc_ratio.get(&cpu_id).copied().unwrap_or(1024),
+                |vcpu_id| {
+                    cpu_ipc_ratio
+                        .get(&vcpu_id)
+                        .copied()
+                        .unwrap_or(DEFAULT_CPU_CAPACITY)
+                },
             )?;
 
             if !cfg.cpu_freq_domains.is_empty() {
@@ -1451,7 +1535,7 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
 
                 for (freq_domain_idx, cpus) in cfg.cpu_freq_domains.iter().enumerate() {
                     let vcpu_domain_path =
-                        cgroup_path.join(format!("vcpu-domain{}", freq_domain_idx));
+                        cgroup_path.join(format!("vcpu-domain{freq_domain_idx}"));
                     // Create subtree for domain
                     create_dir_all(&vcpu_domain_path)?;
 
@@ -1473,9 +1557,30 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
         }
     }
 
+    let vcpu_count = cfg.vcpu_count.unwrap_or(1);
+    let vcpu_properties = arch::derive_vcpu_properties(
+        vcpu_count,
+        &vcpu_capacity,
+        &cfg.dynamic_power_coefficient,
+        &vcpu_frequencies,
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        ))]
+        &normalized_cpu_ipc_ratios,
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        ))]
+        &vcpu_domains,
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        ))]
+        &vcpu_domain_paths,
+    );
+
     Ok(VmComponents {
-        #[cfg(target_arch = "x86_64")]
-        ac_adapter: cfg.ac_adapter,
         #[cfg(target_arch = "x86_64")]
         break_linux_pci_config_io: cfg.break_linux_pci_config_io,
         memory_size: cfg
@@ -1486,19 +1591,11 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
         swiotlb,
         fw_cfg_enable,
         bootorder_fw_cfg_blob: Vec::new(),
-        vcpu_count: cfg.vcpu_count.unwrap_or(1),
+        vcpu_properties,
         vcpu_affinity: cfg.vcpu_affinity.clone(),
-        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-        vcpu_domains,
-        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-        vcpu_domain_paths,
-        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-        cpu_frequencies,
         fw_cfg_parameters: cfg.fw_cfg_parameters.clone(),
-        cpu_clusters,
-        cpu_capacity,
-        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-        normalized_cpu_ipc_ratios,
+        vcpu_clusters,
+        dev_pm: cfg.dev_pm,
         no_smt: cfg.no_smt,
         hugepages: cfg.hugepages,
         hv_cfg: hypervisor::Config {
@@ -1507,6 +1604,7 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
             protection_type: cfg.protection_type,
             #[cfg(all(target_os = "android", target_arch = "aarch64"))]
             ffa: cfg.ffa.map(|g| g.auto).unwrap_or(false),
+            force_disable_readonly_mem: cfg.force_disable_readonly_mem,
         },
         vm_image,
         android_fstab: cfg
@@ -1542,16 +1640,17 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
         force_s2idle: cfg.force_s2idle,
         pvm_fw: pvm_fw_image,
         pci_config: cfg.pci_config,
-        dynamic_power_coefficient: cfg.dynamic_power_coefficient.clone(),
         boot_cpu: cfg.boot_cpu,
-        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        vfio_platform_pm: cfg.vfio_platform_pm,
+        #[cfg(target_arch = "aarch64")]
         virt_cpufreq_v2: cfg.virt_cpufreq_v2,
-        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        smccc_trng: cfg.smccc_trng,
+        #[cfg(target_arch = "aarch64")]
         sve_config: cfg.sve.unwrap_or_default(),
     })
 }
 
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 fn normalize_cpu_ipc_ratios(
     max_frequency_per_cpu: impl Iterator<Item = (usize, u32)>,
     host_max_freq: u32,
@@ -1680,11 +1779,13 @@ fn create_guest_memory(
         mem_policy |= MemoryPolicy::USE_HUGEPAGES;
     }
 
-    if cfg.lock_guest_memory || cfg.lock_guest_memory_dontneed {
+    if cfg.lock_guest_memory {
         mem_policy |= MemoryPolicy::LOCK_GUEST_MEMORY;
     }
-    if cfg.lock_guest_memory_dontneed {
-        mem_policy |= MemoryPolicy::USE_DONTNEED_LOCKED;
+    // When sandboxing is enabled, we can MADV_REMOVE from the balloon process, otherwise, fallback
+    // to using FALLOC_FL_PUNCH_HOLE.
+    if cfg.jail_config.is_none() {
+        mem_policy |= MemoryPolicy::USE_PUNCHHOLE_LOCKED;
     }
     guest_mem.set_memory_policy(mem_policy);
 
@@ -1705,7 +1806,6 @@ fn create_guest_memory(
 fn run_gz(device_path: Option<&Path>, cfg: Config, components: VmComponents) -> Result<ExitState> {
     use devices::GeniezoneKernelIrqChip;
     use hypervisor::geniezone::Geniezone;
-    use hypervisor::geniezone::GeniezoneVcpu;
     use hypervisor::geniezone::GeniezoneVm;
 
     let device_path = device_path.unwrap_or(Path::new(GENIEZONE_PATH));
@@ -1726,32 +1826,91 @@ fn run_gz(device_path: Option<&Path>, cfg: Config, components: VmComponents) -> 
         None
     };
 
-    let vm =
-        GeniezoneVm::new(&gzvm, guest_mem, components.hv_cfg).context("failed to create vm")?;
+    let vm = Arc::new(
+        GeniezoneVm::new(&gzvm, guest_mem, components.hv_cfg).context("failed to create vm")?,
+    );
 
     // Check that the VM was actually created in protected mode as expected.
     if cfg.protection_type.isolates_memory() && !vm.check_capability(VmCap::Protected) {
         bail!("Failed to create protected VM");
     }
-    let vm_clone = vm.try_clone().context("failed to clone vm")?;
 
     let ioapic_host_tube;
-    let mut irq_chip = match cfg.irq_chip.unwrap_or(IrqChipKind::Kernel) {
+    let irq_chip = match cfg.irq_chip.unwrap_or_default() {
         IrqChipKind::Split => bail!("Geniezone does not support split irqchip mode"),
         IrqChipKind::Userspace => bail!("Geniezone does not support userspace irqchip mode"),
-        IrqChipKind::Kernel => {
+        IrqChipKind::Kernel { allow_vgic_its: _ } => {
             ioapic_host_tube = None;
-            GeniezoneKernelIrqChip::new(vm_clone, components.vcpu_count)
+            GeniezoneKernelIrqChip::new(vm.clone(), components.vcpu_properties.len())
                 .context("failed to create IRQ chip")?
         }
     };
 
-    run_vm::<GeniezoneVcpu, GeniezoneVm>(
+    run_vm(
         cfg,
         components,
         &arch_memory_layout,
         vm,
-        &mut irq_chip,
+        Arc::new(irq_chip),
+        ioapic_host_tube,
+        #[cfg(feature = "swap")]
+        swap_controller,
+    )
+}
+
+#[cfg(all(target_arch = "aarch64", feature = "halla"))]
+fn run_halla(
+    device_path: Option<&Path>,
+    cfg: Config,
+    components: VmComponents,
+) -> Result<ExitState> {
+    use devices::HallaKernelIrqChip;
+    use hypervisor::halla::Halla;
+    use hypervisor::halla::HallaVm;
+
+    let device_path = device_path.unwrap_or(Path::new(HALLA_PATH));
+    let hvm = Halla::new_with_path(device_path)
+        .with_context(|| format!("failed to open Halla device {}", device_path.display()))?;
+
+    let arch_memory_layout =
+        Arch::arch_memory_layout(&components).context("failed to create arch memory layout")?;
+    let guest_mem = create_guest_memory(&cfg, &components, &arch_memory_layout, &hvm)?;
+
+    #[cfg(feature = "swap")]
+    let swap_controller = if let Some(swap_dir) = cfg.swap_dir.as_ref() {
+        Some(
+            SwapController::launch(guest_mem.clone(), swap_dir, cfg.jail_config.as_ref())
+                .context("launch vmm-swap monitor process")?,
+        )
+    } else {
+        None
+    };
+
+    let vm =
+        Arc::new(HallaVm::new(&hvm, guest_mem, components.hv_cfg).context("failed to create vm")?);
+
+    // Check that the VM was actually created in protected mode as expected.
+    if cfg.protection_type.isolates_memory() && !vm.check_capability(VmCap::Protected) {
+        bail!("Failed to create protected VM");
+    }
+
+    let ioapic_host_tube;
+    let irq_chip = match cfg.irq_chip.unwrap_or_default() {
+        IrqChipKind::Split => bail!("Halla does not support split irqchip mode"),
+        IrqChipKind::Userspace => bail!("Halla does not support userspace irqchip mode"),
+        IrqChipKind::Kernel { allow_vgic_its: _ } => {
+            ioapic_host_tube = None;
+            HallaKernelIrqChip::new(vm.clone(), components.vcpu_properties.len())
+                .context("failed to create IRQ chip")?
+        }
+    };
+
+    run_vm(
+        cfg,
+        components,
+        &arch_memory_layout,
+        vm,
+        Arc::new(irq_chip),
         ioapic_host_tube,
         #[cfg(feature = "swap")]
         swap_controller,
@@ -1763,7 +1922,6 @@ fn run_kvm(device_path: Option<&Path>, cfg: Config, components: VmComponents) ->
     #[cfg(target_arch = "x86_64")]
     use devices::KvmSplitIrqChip;
     use hypervisor::kvm::Kvm;
-    use hypervisor::kvm::KvmVcpu;
     use hypervisor::kvm::KvmVm;
 
     let device_path = device_path.unwrap_or(Path::new(KVM_PATH));
@@ -1784,7 +1942,8 @@ fn run_kvm(device_path: Option<&Path>, cfg: Config, components: VmComponents) ->
         None
     };
 
-    let vm = KvmVm::new(&kvm, guest_mem, components.hv_cfg).context("failed to create vm")?;
+    let vm =
+        Arc::new(KvmVm::new(&kvm, guest_mem, components.hv_cfg).context("failed to create vm")?);
 
     #[cfg(target_arch = "x86_64")]
     if cfg.itmt {
@@ -1799,26 +1958,9 @@ fn run_kvm(device_path: Option<&Path>, cfg: Config, components: VmComponents) ->
     if cfg.protection_type.isolates_memory() && !vm.check_capability(VmCap::Protected) {
         bail!("Failed to create protected VM");
     }
-    let vm_clone = vm.try_clone().context("failed to clone vm")?;
-
-    enum KvmIrqChip {
-        #[cfg(target_arch = "x86_64")]
-        Split(KvmSplitIrqChip),
-        Kernel(KvmKernelIrqChip),
-    }
-
-    impl KvmIrqChip {
-        fn as_mut(&mut self) -> &mut dyn IrqChipArch {
-            match self {
-                #[cfg(target_arch = "x86_64")]
-                KvmIrqChip::Split(i) => i,
-                KvmIrqChip::Kernel(i) => i,
-            }
-        }
-    }
 
     let ioapic_host_tube;
-    let mut irq_chip = match cfg.irq_chip.unwrap_or(IrqChipKind::Kernel) {
+    let irq_chip: Arc<dyn IrqChipArch> = match cfg.irq_chip.unwrap_or_default() {
         IrqChipKind::Userspace => {
             bail!("KVM userspace irqchip mode not implemented");
         }
@@ -1830,10 +1972,10 @@ fn run_kvm(device_path: Option<&Path>, cfg: Config, components: VmComponents) ->
                 let (host_tube, ioapic_device_tube) =
                     Tube::pair().context("failed to create tube")?;
                 ioapic_host_tube = Some(host_tube);
-                KvmIrqChip::Split(
+                Arc::new(
                     KvmSplitIrqChip::new(
-                        vm_clone,
-                        components.vcpu_count,
+                        vm.clone(),
+                        components.vcpu_properties.len(),
                         ioapic_device_tube,
                         Some(24),
                     )
@@ -1841,28 +1983,36 @@ fn run_kvm(device_path: Option<&Path>, cfg: Config, components: VmComponents) ->
                 )
             }
         }
-        IrqChipKind::Kernel => {
+        IrqChipKind::Kernel {
+            #[cfg(target_arch = "aarch64")]
+            allow_vgic_its,
+        } => {
             ioapic_host_tube = None;
-            KvmIrqChip::Kernel(
-                KvmKernelIrqChip::new(vm_clone, components.vcpu_count)
-                    .context("failed to create IRQ chip")?,
+            Arc::new(
+                KvmKernelIrqChip::new(
+                    vm.clone(),
+                    components.vcpu_properties.len(),
+                    #[cfg(target_arch = "aarch64")]
+                    allow_vgic_its,
+                )
+                .context("failed to create IRQ chip")?,
             )
         }
     };
 
-    run_vm::<KvmVcpu, KvmVm>(
+    run_vm(
         cfg,
         components,
         &arch_memory_layout,
         vm,
-        irq_chip.as_mut(),
+        irq_chip,
         ioapic_host_tube,
         #[cfg(feature = "swap")]
         swap_controller,
     )
 }
 
-#[cfg(all(any(target_arch = "arm", target_arch = "aarch64"), feature = "gunyah"))]
+#[cfg(all(target_arch = "aarch64", feature = "gunyah"))]
 fn run_gunyah(
     device_path: Option<&Path>,
     qcom_trusted_vm_id: Option<u16>,
@@ -1872,7 +2022,6 @@ fn run_gunyah(
 ) -> Result<ExitState> {
     use devices::GunyahIrqChip;
     use hypervisor::gunyah::Gunyah;
-    use hypervisor::gunyah::GunyahVcpu;
     use hypervisor::gunyah::GunyahVm;
 
     let device_path = device_path.unwrap_or(Path::new(GUNYAH_PATH));
@@ -1893,28 +2042,28 @@ fn run_gunyah(
         None
     };
 
-    let vm = GunyahVm::new(
-        &gunyah,
-        qcom_trusted_vm_id,
-        qcom_trusted_vm_pas_id,
-        guest_mem,
-        components.hv_cfg,
-    )
-    .context("failed to create vm")?;
+    let vm = Arc::new(
+        GunyahVm::new(
+            &gunyah,
+            qcom_trusted_vm_id,
+            qcom_trusted_vm_pas_id,
+            guest_mem,
+            components.hv_cfg,
+        )
+        .context("failed to create vm")?,
+    );
 
     // Check that the VM was actually created in protected mode as expected.
     if cfg.protection_type.isolates_memory() && !vm.check_capability(VmCap::Protected) {
         bail!("Failed to create protected VM");
     }
 
-    let vm_clone = vm.try_clone()?;
-
-    run_vm::<GunyahVcpu, GunyahVm>(
+    run_vm(
         cfg,
         components,
         &arch_memory_layout,
-        vm,
-        &mut GunyahIrqChip::new(vm_clone)?,
+        vm.clone(),
+        Arc::new(GunyahIrqChip::new(vm)?),
         None,
         #[cfg(feature = "swap")]
         swap_controller,
@@ -1930,8 +2079,7 @@ fn get_default_hypervisor() -> Option<HypervisorKind> {
         });
     }
 
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-    #[cfg(feature = "geniezone")]
+    #[cfg(all(target_arch = "aarch64", feature = "geniezone"))]
     {
         let gz_path = Path::new(GENIEZONE_PATH);
         if gz_path.exists() {
@@ -1941,11 +2089,18 @@ fn get_default_hypervisor() -> Option<HypervisorKind> {
         }
     }
 
-    #[cfg(all(
-        unix,
-        any(target_arch = "arm", target_arch = "aarch64"),
-        feature = "gunyah"
-    ))]
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(feature = "halla")]
+    {
+        let halla_path = Path::new(HALLA_PATH);
+        if halla_path.exists() {
+            return Some(HypervisorKind::Halla {
+                device: Some(halla_path.to_path_buf()),
+            });
+        }
+    }
+
+    #[cfg(all(unix, target_arch = "aarch64", feature = "gunyah"))]
     {
         let gunyah_path = Path::new(GUNYAH_PATH);
         if gunyah_path.exists() {
@@ -1973,14 +2128,12 @@ pub fn run_config(cfg: Config) -> Result<ExitState> {
 
     match hypervisor {
         HypervisorKind::Kvm { device } => run_kvm(device.as_deref(), cfg, components),
-        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-        #[cfg(feature = "geniezone")]
+        #[cfg(all(target_arch = "aarch64", feature = "geniezone"))]
         HypervisorKind::Geniezone { device } => run_gz(device.as_deref(), cfg, components),
-        #[cfg(all(
-            unix,
-            any(target_arch = "arm", target_arch = "aarch64"),
-            feature = "gunyah"
-        ))]
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(feature = "halla")]
+        HypervisorKind::Halla { device } => run_halla(device.as_deref(), cfg, components),
+        #[cfg(all(unix, target_arch = "aarch64", feature = "gunyah"))]
         HypervisorKind::Gunyah {
             device,
             qcom_trusted_vm_id,
@@ -1995,19 +2148,15 @@ pub fn run_config(cfg: Config) -> Result<ExitState> {
     }
 }
 
-fn run_vm<Vcpu, V>(
+fn run_vm(
     cfg: Config,
     #[allow(unused_mut)] mut components: VmComponents,
     arch_memory_layout: &<Arch as LinuxArch>::ArchMemoryLayout,
-    mut vm: V,
-    irq_chip: &mut dyn IrqChipArch,
+    vm: Arc<dyn VmArch>,
+    irq_chip: Arc<dyn IrqChipArch>,
     ioapic_host_tube: Option<Tube>,
     #[cfg(feature = "swap")] mut swap_controller: Option<SwapController>,
-) -> Result<ExitState>
-where
-    Vcpu: VcpuArch + 'static,
-    V: VmArch + 'static,
-{
+) -> Result<ExitState> {
     if cfg.jail_config.is_some() {
         // Printing something to the syslog before entering minijail so that libc's syslogger has a
         // chance to open files necessary for its operation, like `/etc/localtime`. After jailing,
@@ -2101,7 +2250,7 @@ where
 
     let pstore_size = components.pstore.as_ref().map(|pstore| pstore.size as u64);
     let mut sys_allocator = SystemAllocator::new(
-        Arch::get_system_allocator_config(&vm, arch_memory_layout),
+        Arch::get_system_allocator_config(&*vm, arch_memory_layout),
         pstore_size,
         &cfg.mmio_address_ranges,
     )
@@ -2110,7 +2259,7 @@ where
     let ramoops_region = match &components.pstore {
         Some(pstore) => Some(
             arch::pstore::create_memory_region(
-                &mut vm,
+                &*vm,
                 sys_allocator.reserved_region().unwrap(),
                 pstore,
             )
@@ -2119,7 +2268,7 @@ where
         None => None,
     };
 
-    create_mmio_file_backed_mappings(&cfg, &mut vm, &mut sys_allocator)?;
+    create_mmio_file_backed_mappings(&cfg, &*vm, &mut sys_allocator)?;
 
     #[cfg(feature = "gpu")]
     // Hold on to the render server jail so it keeps running until we exit run_vm()
@@ -2145,7 +2294,7 @@ where
 
     let mut devices = create_devices(
         &cfg,
-        &mut vm,
+        &*vm,
         &mut sys_allocator,
         &mut add_control_tube,
         &vm_evt_wrtube,
@@ -2315,15 +2464,24 @@ where
                     .with_context(|| {
                         format!("failed to open device tree overlay {}", o.path.display())
                     })?,
-                do_filter: o.filter_devs,
+                symbol_allowlist: o.select_symbols.clone().map(|v| v.into_iter().collect()),
             })
         })
         .collect::<Result<Vec<DtbOverlay>>>()?;
 
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-    let vcpu_domain_paths = components.vcpu_domain_paths.clone();
+    #[cfg(target_arch = "aarch64")]
+    let vcpu_domain_paths: BTreeMap<usize, PathBuf> = components
+        .vcpu_properties
+        .iter()
+        .filter_map(|(id, props)| {
+            props
+                .vcpu_domain_path
+                .as_ref()
+                .map(|path| (*id, path.clone()))
+        })
+        .collect();
 
-    let mut linux = Arch::build_vm::<V, Vcpu>(
+    let mut linux = Arch::build_vm(
         components,
         arch_memory_layout,
         &vm_evt_wrtube,
@@ -2334,7 +2492,7 @@ where
         vm,
         ramoops_region,
         devices,
-        irq_chip,
+        irq_chip.clone(),
         &mut vcpu_ids,
         cfg.dump_device_tree_blob.clone(),
         simple_jail(cfg.jail_config.as_ref(), "serial_device")?,
@@ -2375,9 +2533,6 @@ where
         }
 
         if let Some(pm) = &linux.pm {
-            for (gpe, notify_dev) in hp_stub.gpe_notify_devs.into_iter() {
-                pm.lock().register_gpe_notify_dev(gpe, notify_dev);
-            }
             for (bus, notify_dev) in hp_stub.pme_notify_devs.into_iter() {
                 pm.lock().register_pme_notify_dev(bus, notify_dev);
             }
@@ -2393,7 +2548,7 @@ where
             .into(),
         );
 
-        let supports_readonly_mapping = linux.vm.supports_readonly_mapping();
+        let supports_readonly_mapping = linux.vm.as_ref().supports_readonly_mapping();
         let pci_root = linux.root_config.clone();
         std::thread::Builder::new()
             .name("pci_root".to_string())
@@ -2438,7 +2593,7 @@ where
         metrics_recv,
         vfio_container_manager,
         worker_process_pids,
-        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        #[cfg(target_arch = "aarch64")]
         vcpu_domain_paths,
     )
 }
@@ -2528,8 +2683,8 @@ fn start_pci_root_worker(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn get_hp_bus<V: VmArch, Vcpu: VcpuArch>(
-    linux: &RunnableLinuxVm<V, Vcpu>,
+fn get_hp_bus(
+    linux: &RunnableLinuxVm,
     host_addr: PciAddress,
 ) -> Result<Arc<Mutex<dyn HotPlugBus>>> {
     for (_, hp_bus) in linux.hotplug_bus.iter() {
@@ -2541,8 +2696,8 @@ fn get_hp_bus<V: VmArch, Vcpu: VcpuArch>(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn add_hotplug_device<V: VmArch, Vcpu: VcpuArch>(
-    linux: &mut RunnableLinuxVm<V, Vcpu>,
+fn add_hotplug_device(
+    linux: &mut RunnableLinuxVm,
     sys_allocator: &mut SystemAllocator,
     cfg: &Config,
     add_control_tube: &mut impl FnMut(AnyControlTube),
@@ -2610,7 +2765,7 @@ fn add_hotplug_device<V: VmArch, Vcpu: VcpuArch>(
             let hotplug_key = HotPlugKey::HostVfio { host_addr };
             let (vfio_device, jail, viommu_mapper) = create_vfio_device(
                 cfg.jail_config.as_ref(),
-                &linux.vm,
+                &*linux.vm,
                 sys_allocator,
                 add_control_tube,
                 &device.path,
@@ -2672,8 +2827,8 @@ fn add_hotplug_device<V: VmArch, Vcpu: VcpuArch>(
 }
 
 #[cfg(feature = "pci-hotplug")]
-fn add_hotplug_net<V: VmArch, Vcpu: VcpuArch>(
-    linux: &mut RunnableLinuxVm<V, Vcpu>,
+fn add_hotplug_net(
+    linux: &mut RunnableLinuxVm,
     sys_allocator: &mut SystemAllocator,
     add_control_tube: &mut impl FnMut(AnyControlTube),
     hotplug_manager: &mut PciHotPlugManager,
@@ -2706,9 +2861,9 @@ fn add_hotplug_net<V: VmArch, Vcpu: VcpuArch>(
 }
 
 #[cfg(feature = "pci-hotplug")]
-fn handle_hotplug_net_command<V: VmArch, Vcpu: VcpuArch>(
+fn handle_hotplug_net_command(
     net_cmd: NetControlCommand,
-    linux: &mut RunnableLinuxVm<V, Vcpu>,
+    linux: &mut RunnableLinuxVm,
     sys_allocator: &mut SystemAllocator,
     add_control_tube: &mut impl FnMut(AnyControlTube),
     hotplug_manager: &mut PciHotPlugManager,
@@ -2728,8 +2883,8 @@ fn handle_hotplug_net_command<V: VmArch, Vcpu: VcpuArch>(
 }
 
 #[cfg(feature = "pci-hotplug")]
-fn handle_hotplug_net_add<V: VmArch, Vcpu: VcpuArch>(
-    linux: &mut RunnableLinuxVm<V, Vcpu>,
+fn handle_hotplug_net_add(
+    linux: &mut RunnableLinuxVm,
     sys_allocator: &mut SystemAllocator,
     add_control_tube: &mut impl FnMut(AnyControlTube),
     hotplug_manager: &mut PciHotPlugManager,
@@ -2757,26 +2912,26 @@ fn handle_hotplug_net_add<V: VmArch, Vcpu: VcpuArch>(
 
     match ret {
         Ok(pci_bus) => VmResponse::PciHotPlugResponse { bus: pci_bus },
-        Err(e) => VmResponse::ErrString(format!("{:?}", e)),
+        Err(e) => VmResponse::ErrString(format!("{e:?}")),
     }
 }
 
 #[cfg(feature = "pci-hotplug")]
-fn handle_hotplug_net_remove<V: VmArch, Vcpu: VcpuArch>(
-    linux: &mut RunnableLinuxVm<V, Vcpu>,
+fn handle_hotplug_net_remove(
+    linux: &mut RunnableLinuxVm,
     sys_allocator: &mut SystemAllocator,
     hotplug_manager: &mut PciHotPlugManager,
     bus: u8,
 ) -> VmResponse {
     match hotplug_manager.remove_hotplug_device(bus, linux, sys_allocator) {
         Ok(_) => VmResponse::Ok,
-        Err(e) => VmResponse::ErrString(format!("{:?}", e)),
+        Err(e) => VmResponse::ErrString(format!("{e:?}")),
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-fn remove_hotplug_bridge<V: VmArch, Vcpu: VcpuArch>(
-    linux: &RunnableLinuxVm<V, Vcpu>,
+fn remove_hotplug_bridge(
+    linux: &RunnableLinuxVm,
     sys_allocator: &mut SystemAllocator,
     buses_to_remove: &mut Vec<u8>,
     hotplug_key: HotPlugKey,
@@ -2810,8 +2965,8 @@ fn remove_hotplug_bridge<V: VmArch, Vcpu: VcpuArch>(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn remove_hotplug_device<V: VmArch, Vcpu: VcpuArch>(
-    linux: &mut RunnableLinuxVm<V, Vcpu>,
+fn remove_hotplug_device(
+    linux: &mut RunnableLinuxVm,
     sys_allocator: &mut SystemAllocator,
     iommu_host_tube: Option<&Tube>,
     device: &HotPlugDeviceInfo,
@@ -2978,7 +3133,7 @@ enum PvClockAction {
 #[cfg(feature = "pvclock")]
 fn send_pvclock_cmd(tube: &Tube, command: PvClockCommand) -> Result<Option<PvClockAction>> {
     tube.send(&command)
-        .with_context(|| format!("failed to send pvclock command {:?}", command))?;
+        .with_context(|| format!("failed to send pvclock command {command:?}"))?;
     let resp = tube
         .recv::<PvClockCommandResponse>()
         .context("failed to receive pvclock command response")?;
@@ -3012,8 +3167,8 @@ fn send_pvclock_cmd(tube: &Tube, command: PvClockCommand) -> Result<Option<PvClo
 }
 
 #[cfg(target_arch = "x86_64")]
-fn handle_hotplug_command<V: VmArch, Vcpu: VcpuArch>(
-    linux: &mut RunnableLinuxVm<V, Vcpu>,
+fn handle_hotplug_command(
+    linux: &mut RunnableLinuxVm,
     sys_allocator: &mut SystemAllocator,
     cfg: &Config,
     add_control_tube: &mut impl FnMut(AnyControlTube),
@@ -3056,8 +3211,8 @@ fn handle_hotplug_command<V: VmArch, Vcpu: VcpuArch>(
     }
 }
 
-struct ControlLoopState<'a, V: VmArch, Vcpu: VcpuArch> {
-    linux: &'a mut RunnableLinuxVm<V, Vcpu>,
+struct ControlLoopState<'a> {
+    linux: &'a mut RunnableLinuxVm,
     cfg: &'a Config,
     sys_allocator: &'a Arc<Mutex<SystemAllocator>>,
     control_tubes: &'a BTreeMap<usize, TaggedControlTube>,
@@ -3091,6 +3246,7 @@ struct ControlLoopState<'a, V: VmArch, Vcpu: VcpuArch> {
     vfio_container_manager: &'a mut VfioContainerManager,
     suspended_pvclock_state: &'a mut Option<hypervisor::ClockState>,
     vcpus_pid_tid: &'a BTreeMap<usize, (u32, u32)>,
+    vm_memory_control_client: &'a VmMemoryClient,
 }
 
 struct VmRequestResult {
@@ -3104,8 +3260,8 @@ impl VmRequestResult {
     }
 }
 
-fn process_vm_request<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
-    state: &mut ControlLoopState<V, Vcpu>,
+fn process_vm_request(
+    state: &mut ControlLoopState,
     id: usize,
     tube: &Tube,
     request: VmRequest,
@@ -3238,10 +3394,57 @@ fn process_vm_request<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
         VmRequest::Throttle(vcpu, cycles) => {
             vcpu::kick_vcpu(
                 &state.vcpu_handles.get(vcpu),
-                state.linux.irq_chip.as_irq_chip(),
+                &*state.linux.irq_chip,
                 VcpuControl::Throttle(cycles),
             );
             return Ok(VmRequestResult::new(None, false));
+        }
+        VmRequest::RegisterMemory {
+            fd,
+            offset,
+            range_start,
+            range_end,
+            cache_coherent,
+        } => {
+            if range_start >= range_end {
+                error!("range_start >= range_end");
+                return Ok(VmRequestResult::new(
+                    Some(VmResponse::Err(base::Error::new(libc::EINVAL))),
+                    false,
+                ));
+            }
+            let source = VmMemorySource::Descriptor {
+                descriptor: fd,
+                offset,
+                size: range_end - range_start,
+            };
+            let dest = VmMemoryDestination::GuestPhysicalAddress(range_start);
+            let cache_type = if cache_coherent {
+                MemCacheType::CacheCoherent
+            } else {
+                MemCacheType::CacheNonCoherent
+            };
+            match state.vm_memory_control_client.register_memory(
+                source,
+                dest,
+                Protection::read_write(),
+                cache_type,
+            ) {
+                Ok(region_id) => VmResponse::RegisterMemory2 {
+                    region_id: region_id.0 .0,
+                },
+                Err(e) => VmResponse::ErrString(format!("register memory failed: {e:?}")),
+            }
+        }
+        VmRequest::UnregisterMemory { region_id } => {
+            let mem_region_id = VmMemoryRegionId(GuestAddress(region_id));
+            match state
+                .vm_memory_control_client
+                .unregister_memory(mem_region_id)
+            {
+                Ok(_) => VmResponse::Ok,
+                Err(e) => VmResponse::ErrString(format!("unregister memory failed: {e:?}")),
+            }
         }
         _ => {
             if !state.cfg.force_s2idle {
@@ -3273,10 +3476,10 @@ fn process_vm_request<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
                         dev.lock().resume_imminent();
                     }
                 }
-                vcpu::kick_all_vcpus(state.vcpu_handles, state.linux.irq_chip.as_irq_chip(), msg);
+                vcpu::kick_all_vcpus(state.vcpu_handles, &*state.linux.irq_chip, msg);
             };
             let response = request.execute(
-                &state.linux.vm,
+                &*state.linux.vm,
                 state.disk_host_tubes,
                 #[cfg(feature = "audio")]
                 state.snd_host_tubes,
@@ -3294,11 +3497,7 @@ fn process_vm_request<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
                 &mut state.linux.bat_control,
                 kick_all_vcpus,
                 |index, msg| {
-                    vcpu::kick_vcpu(
-                        &state.vcpu_handles.get(index),
-                        state.linux.irq_chip.as_irq_chip(),
-                        msg,
-                    )
+                    vcpu::kick_vcpu(&state.vcpu_handles.get(index), &*state.linux.irq_chip, msg)
                 },
                 state.cfg.force_s2idle,
                 #[cfg(feature = "swap")]
@@ -3378,8 +3577,8 @@ fn process_vm_request<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     Ok(VmRequestResult::new(Some(response), false))
 }
 
-fn process_vm_control_event<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
-    state: &mut ControlLoopState<V, Vcpu>,
+fn process_vm_control_event(
+    state: &mut ControlLoopState,
     id: usize,
     socket: &TaggedControlTube,
 ) -> Result<(bool, Vec<usize>, Vec<TaggedControlTube>)> {
@@ -3410,7 +3609,7 @@ fn process_vm_control_event<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
         },
         TaggedControlTube::VmMsync(tube) => match tube.recv::<VmMemoryMappingRequest>() {
             Ok(request) => {
-                let response = request.execute(&mut state.linux.vm);
+                let response = request.execute(&*state.linux.vm);
                 if let Err(e) = tube.send(&response) {
                     error!("failed to send VmMsyncResponse: {}", e);
                 }
@@ -3425,8 +3624,7 @@ fn process_vm_control_event<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
         },
         TaggedControlTube::Fs(tube) => match tube.recv::<FsMappingRequest>() {
             Ok(request) => {
-                let response =
-                    request.execute(&mut state.linux.vm, &mut state.sys_allocator.lock());
+                let response = request.execute(&*state.linux.vm, &mut state.sys_allocator.lock());
                 if let Err(e) = tube.send(&response) {
                     error!("failed to send VmResponse: {}", e);
                 }
@@ -3512,9 +3710,8 @@ fn make_addr_tube_from_maybe_existing(
             socket_addr: addr,
         })
     } else {
-        let sock = UnixSeqpacket::connect(addr.clone()).with_context(|| {
-            format!("failed to connect to registered listening socket {}", addr)
-        })?;
+        let sock = UnixSeqpacket::connect(addr.clone())
+            .with_context(|| format!("failed to connect to registered listening socket {addr}"))?;
         let tube = ProtoTube::from(Tube::try_from(sock)?);
         Ok(AddressedProtoTube {
             tube: Rc::new(tube),
@@ -3523,8 +3720,8 @@ fn make_addr_tube_from_maybe_existing(
     }
 }
 
-fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
-    mut linux: RunnableLinuxVm<V, Vcpu>,
+fn run_control(
+    mut linux: RunnableLinuxVm,
     sys_allocator: SystemAllocator,
     cfg: Config,
     control_server_socket: Option<UnlinkUnixSeqpacketListener>,
@@ -3548,10 +3745,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     mut vfio_container_manager: VfioContainerManager,
     // A set of PID of child processes whose clean exit is expected and can be ignored.
     mut worker_process_pids: BTreeSet<Pid>,
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))] vcpu_domain_paths: BTreeMap<
-        usize,
-        PathBuf,
-    >,
+    #[cfg(target_arch = "aarch64")] vcpu_domain_paths: BTreeMap<usize, PathBuf>,
 ) -> Result<ExitState> {
     // Split up `all_control_tubes`.
     #[cfg(feature = "balloon")]
@@ -3732,7 +3926,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
 
     // vCPU freq domains are currently only supported with CgroupsV2.
     let mut vcpu_cgroup_v2_files: std::collections::BTreeMap<usize, File> = BTreeMap::new();
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     for (vcpu_id, vcpu_domain_path) in vcpu_domain_paths.iter() {
         let vcpu_cgroup_v2_file = File::create(vcpu_domain_path.join("cgroup.threads"))
             .with_context(|| {
@@ -3816,9 +4010,9 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
         };
 
         let (to_vcpu_channel, from_main_channel) = mpsc::channel();
-        let vcpu_affinity = match linux.vcpu_affinity.clone() {
-            Some(VcpuAffinity::Global(v)) => v,
-            Some(VcpuAffinity::PerVcpu(mut m)) => m.remove(&cpu_id).unwrap_or_default(),
+        let vcpu_affinity = match &linux.vcpu_affinity {
+            Some(VcpuAffinity::Global(v)) => v.clone(),
+            Some(VcpuAffinity::PerVcpu(m)) => m.get(&cpu_id).cloned().unwrap_or_default(),
             None => Default::default(),
         };
 
@@ -3841,7 +4035,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
         #[cfg(target_arch = "x86_64")]
         let bus_lock_ratelimit_ctrl = Arc::clone(&bus_lock_ratelimit_ctrl);
 
-        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        #[cfg(target_arch = "aarch64")]
         let cpu_config = None;
 
         #[cfg(target_arch = "riscv64")]
@@ -3852,11 +4046,8 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
             vcpu_ids[cpu_id],
             vcpu,
             vcpu_init,
-            linux.vm.try_clone().context("failed to clone vm")?,
-            linux
-                .irq_chip
-                .try_box_clone()
-                .context("failed to clone irqchip")?,
+            linux.vm.clone(),
+            linux.irq_chip.clone(),
             linux.vcpu_count,
             linux.rt_cpus.contains(&cpu_id),
             vcpu_affinity,
@@ -3864,6 +4055,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
             vcpu_thread_barrier.clone(),
             (*linux.io_bus).clone(),
             (*linux.mmio_bus).clone(),
+            (*linux.hypercall_bus).clone(),
             vm_evt_wrtube
                 .try_clone()
                 .context("failed to clone vm event tube")?,
@@ -3924,7 +4116,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
 
     let (irq_handler_control, irq_handler_control_for_thread) = Tube::pair()?;
     let sys_allocator_for_thread = sys_allocator_mutex.clone();
-    let irq_chip_for_thread = linux.irq_chip.try_box_clone()?;
+    let irq_chip_for_thread = linux.irq_chip.clone();
     let irq_handler_thread = std::thread::Builder::new()
         .name("irq_handler_thread".into())
         .spawn(move || {
@@ -3937,11 +4129,17 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
         })
         .unwrap();
 
+    let (vm_memory_control_tube1, vm_memory_control_tube_2) = Tube::pair()?;
+    vm_memory_control_tubes.push(VmMemoryTube {
+        tube: vm_memory_control_tube1,
+        expose_with_viommu: false,
+    });
+    let vm_memory_control_client = VmMemoryClient::new(vm_memory_control_tube_2);
     let (vm_memory_handler_control, vm_memory_handler_control_for_thread) = Tube::pair()?;
     let vm_memory_handler_thread = std::thread::Builder::new()
         .name("vm_memory_handler_thread".into())
         .spawn({
-            let vm = linux.vm.try_clone().context("failed to clone Vm")?;
+            let vm = linux.vm.clone();
             let sys_allocator_mutex = sys_allocator_mutex.clone();
             let iommu_client = iommu_host_tube
                 .as_ref()
@@ -3969,27 +4167,20 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     if let Some(path) = &cfg.restore_path {
         vm_control::do_restore(
             path,
-            |msg| vcpu::kick_all_vcpus(&vcpu_handles, linux.irq_chip.as_irq_chip(), msg),
-            |msg, index| {
-                vcpu::kick_vcpu(&vcpu_handles.get(index), linux.irq_chip.as_irq_chip(), msg)
-            },
+            |msg| vcpu::kick_all_vcpus(&vcpu_handles, &*linux.irq_chip, msg),
+            |msg, index| vcpu::kick_vcpu(&vcpu_handles.get(index), &*linux.irq_chip, msg),
             &irq_handler_control,
             &device_ctrl_tube,
             linux.vcpu_count,
-            |image| {
-                linux
-                    .irq_chip
-                    .try_box_clone()?
-                    .restore(image, linux.vcpu_count)
-            },
+            |image| linux.irq_chip.restore(image, linux.vcpu_count),
             /* require_encrypted= */ false,
             &mut suspended_pvclock_state,
-            &linux.vm,
+            &*linux.vm,
         )?;
         // Allow the vCPUs to start for real.
         vcpu::kick_all_vcpus(
             &vcpu_handles,
-            linux.irq_chip.as_irq_chip(),
+            &*linux.irq_chip,
             VcpuControl::RunState(post_restore_run_mode),
         )
     }
@@ -4080,6 +4271,14 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
                                 info!("vcpu crashed");
                                 exit_state = ExitState::Crash;
                             }
+                            VmEventType::GuestPanic => {
+                                info!("guest panic event");
+                                exit_state = ExitState::GuestPanic;
+                            }
+                            VmEventType::DeviceCrashed => {
+                                info!("device crashed");
+                                exit_state = ExitState::Crash;
+                            }
                             VmEventType::Panic(panic_code) => {
                                 pvpanic_code = PvPanicCode::from_u8(panic_code);
                                 info!("Guest reported panic [Code: {}]", pvpanic_code);
@@ -4114,7 +4313,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
                         info!("VM requested {}", mode);
                         vcpu::kick_all_vcpus(
                             &vcpu_handles,
-                            linux.irq_chip.as_irq_chip(),
+                            &*linux.irq_chip,
                             VcpuControl::RunState(mode),
                         );
                     }
@@ -4132,8 +4331,8 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
                     {
                         let pid = siginfo.ssi_pid;
                         let pid_label = match linux.pid_debug_label_map.get(&pid) {
-                            Some(label) => format!("{} (pid {})", label, pid),
-                            None => format!("pid {}", pid),
+                            Some(label) => format!("{label} (pid {pid})"),
+                            None => format!("pid {pid}"),
                         };
 
                         // TODO(kawasin): this is a temporary exception until device suspension.
@@ -4169,10 +4368,24 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
                             continue;
                         }
 
-                        error!(
-                            "child {} exited: signo {}, status {}, code {}",
-                            pid_label, siginfo.ssi_signo, siginfo.ssi_status, siginfo.ssi_code
-                        );
+                        if siginfo.ssi_signo == libc::SIGCHLD as u32
+                            && (siginfo.ssi_code == libc::CLD_KILLED
+                                || siginfo.ssi_code == libc::CLD_DUMPED)
+                        {
+                            error!(
+                                "child {} killed by signal {} ({})",
+                                pid_label,
+                                siginfo.ssi_status,
+                                base::signal::Signal::try_from(siginfo.ssi_status)
+                                    .map(|s| s.to_string())
+                                    .unwrap_or("unknown".to_string()),
+                            );
+                        } else {
+                            error!(
+                                "child {} exited: signo {}, status {}, code {}",
+                                pid_label, siginfo.ssi_signo, siginfo.ssi_status, siginfo.ssi_code
+                            );
+                        }
                         do_exit = true;
                     }
                     if do_exit {
@@ -4233,6 +4446,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
                             vfio_container_manager: &mut vfio_container_manager,
                             suspended_pvclock_state: &mut suspended_pvclock_state,
                             vcpus_pid_tid: &vcpus_pid_tid,
+                            vm_memory_control_client: &vm_memory_control_client,
                         };
                         let (exit_requested, mut ids_to_remove, add_tubes) =
                             process_vm_control_event(&mut state, id, socket)?;
@@ -4290,7 +4504,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
 
     vcpu::kick_all_vcpus(
         &vcpu_handles,
-        linux.irq_chip.as_irq_chip(),
+        &*linux.irq_chip,
         VcpuControl::RunState(VmRunMode::Exiting),
     );
     for (handle, _) in vcpu_handles {
@@ -4405,7 +4619,7 @@ enum IrqHandlerToken {
 /// Handles IRQs and requests from devices to add additional IRQ lines.
 fn irq_handler_thread(
     irq_control_tubes: Vec<Tube>,
-    mut irq_chip: Box<dyn IrqChipArch + 'static>,
+    irq_chip: Arc<dyn IrqChipArch>,
     sys_allocator_mutex: Arc<Mutex<SystemAllocator>>,
     handler_control: Tube,
 ) -> anyhow::Result<()> {
@@ -4524,7 +4738,7 @@ fn irq_handler_thread(
                     if let Some(tube) = irq_control_tubes.get(&id) {
                         handle_irq_tube_request(
                             &sys_allocator_mutex,
-                            &mut irq_chip,
+                            &*irq_chip,
                             &mut vm_irq_tubes_to_remove,
                             &wait_ctx,
                             tube,
@@ -4580,7 +4794,7 @@ fn irq_handler_thread(
 
 fn handle_irq_tube_request(
     sys_allocator_mutex: &Arc<Mutex<SystemAllocator>>,
-    irq_chip: &mut Box<dyn IrqChipArch + 'static>,
+    irq_chip: &dyn IrqChipArch,
     vm_irq_tubes_to_remove: &mut Vec<usize>,
     wait_ctx: &WaitContext<IrqHandlerToken>,
     tube: &Tube,
@@ -4594,7 +4808,7 @@ fn handle_irq_tube_request(
                         IrqSetup::Event(irq, ev, device_id, queue_id, device_name) => {
                             let irq_evt = devices::IrqEdgeEvent::from_event(ev.try_clone()?);
                             let source = IrqEventSource {
-                                device_id: device_id.try_into().expect("Invalid device_id"),
+                                device_id,
                                 queue_id,
                                 device_name,
                             };
@@ -4644,7 +4858,7 @@ pub enum VmMemoryHandlerRequest {
 
 fn vm_memory_handler_thread(
     control_tubes: Vec<VmMemoryTube>,
-    mut vm: impl Vm,
+    vm: Arc<dyn Vm>,
     sys_allocator_mutex: Arc<Mutex<SystemAllocator>>,
     mut gralloc: RutabagaGralloc,
     mut iommu_client: Option<VmMemoryRequestIommuClient>,
@@ -4717,7 +4931,7 @@ fn vm_memory_handler_thread(
                             Ok(request) => {
                                 let response = request.execute(
                                     tube,
-                                    &mut vm,
+                                    &*vm,
                                     &mut sys_allocator_mutex.lock(),
                                     &mut gralloc,
                                     if *expose_with_viommu {
@@ -4841,10 +5055,10 @@ fn jail_and_start_vu_device<T: VirtioDeviceBuilder>(
     // return `None` so fall back to an empty (i.e. non-constrained) Minijail.
     let jail = params
         .create_jail(jail_config, jail_type)
-        .with_context(|| format!("failed to create jail for {}", name))?
+        .with_context(|| format!("failed to create jail for {name}"))?
         .ok_or(())
         .or_else(|_| Minijail::new())
-        .with_context(|| format!("failed to create empty jail for {}", name))?;
+        .with_context(|| format!("failed to create empty jail for {name}"))?;
 
     // Create the device in the parent process, so the child does not need any privileges necessary
     // to do it (only runtime capabilities are required).
@@ -5074,7 +5288,7 @@ pub fn start_devices(opts: DevicesCommand) -> anyhow::Result<()> {
     // Now wait for all device processes to return.
     while !devices_jails.is_empty() {
         match base::linux::wait_for_pid(-1, 0) {
-            Err(e) => panic!("error waiting for child process to complete: {:#}", e),
+            Err(e) => panic!("error waiting for child process to complete: {e:#}"),
             Ok((Some(pid), wait_status)) => match devices_jails.remove_entry(&pid) {
                 Some((_, info)) => {
                     if let Some(status) = wait_status.code() {
@@ -5119,6 +5333,7 @@ pub fn setup_emulator_crash_reporting(_cfg: &Config) -> anyhow::Result<String> {
 mod tests {
     use std::path::PathBuf;
 
+    use arch::CpuSet;
     use vm_memory::MemoryRegionPurpose;
 
     use super::*;
@@ -5371,7 +5586,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn normalized_cpu_ipc_ratios_simple() {
         let host_max_freq = 5000000;
@@ -5391,11 +5606,86 @@ mod tests {
                 )
             }),
             host_max_freq,
-            |cpu_id| cpu_ipc_ratio.get(&cpu_id).copied().unwrap_or(1024),
+            |cpu_id| {
+                cpu_ipc_ratio
+                    .get(&cpu_id)
+                    .copied()
+                    .unwrap_or(DEFAULT_CPU_CAPACITY)
+            },
         )
         .expect("normalize_cpu_ipc_ratios failed");
 
         let ratios: Vec<(usize, u32)> = normalized_cpu_ipc_ratios.into_iter().collect();
         assert_eq!(ratios, vec![(0, 102), (1, 20)]);
+    }
+
+    #[test]
+    fn test_get_representative_pcpu() {
+        use std::collections::BTreeMap;
+        let mut affinity_map = BTreeMap::new();
+        affinity_map.insert(0, arch::CpuSet::new(vec![4, 5]));
+        affinity_map.insert(1, arch::CpuSet::new(vec![6]));
+        let vcpu_affinity = Some(VcpuAffinity::PerVcpu(affinity_map));
+
+        assert_eq!(get_representative_pcpu(0, &vcpu_affinity), 4);
+        assert_eq!(get_representative_pcpu(1, &vcpu_affinity), 6);
+        assert_eq!(get_representative_pcpu(2, &vcpu_affinity), 2); // Fallback to vcpu_id on missing vCPU
+
+        let global_affinity = Some(VcpuAffinity::Global(arch::CpuSet::new(vec![7, 8])));
+        assert_eq!(get_representative_pcpu(0, &global_affinity), 7);
+        assert_eq!(get_representative_pcpu(1, &global_affinity), 7);
+
+        assert_eq!(get_representative_pcpu(0, &None), 0);
+        assert_eq!(get_representative_pcpu(1, &None), 1);
+    }
+
+    #[test]
+    fn test_map_vcpu_capacity() {
+        let vcpu_count = 2;
+        // Assume PCPU 1 is offline or skipped.
+        // VCPU 0 -> PCPU 0
+        // VCPU 1 -> PCPU 2
+        let mut affinity_map = BTreeMap::new();
+        affinity_map.insert(0, CpuSet::new(vec![0]));
+        affinity_map.insert(1, CpuSet::new(vec![2]));
+        let vcpu_affinity = Some(VcpuAffinity::PerVcpu(affinity_map));
+
+        let mut host_capacity = BTreeMap::new();
+        host_capacity.insert(0, 512);
+        host_capacity.insert(2, 1024);
+        // PCPU 1 is missing (offline).
+
+        let vcpu_capacity = map_vcpu_capacity(vcpu_count, &vcpu_affinity, &host_capacity).unwrap();
+
+        // Verify lookup by VCPU ID
+        assert_eq!(*vcpu_capacity.get(&0).unwrap(), 512);
+        assert_eq!(*vcpu_capacity.get(&1).unwrap(), 1024);
+    }
+
+    #[test]
+    fn test_map_vcpu_clusters() {
+        use std::collections::BTreeMap;
+        let host_clusters = vec![
+            arch::CpuSet::new(vec![0, 1, 2, 3]),
+            arch::CpuSet::new(vec![4, 5, 6, 7]),
+        ];
+
+        let mut affinity_map = BTreeMap::new();
+        affinity_map.insert(0, arch::CpuSet::new(vec![0])); // in cluster 0
+        affinity_map.insert(1, arch::CpuSet::new(vec![4])); // in cluster 1
+        affinity_map.insert(2, arch::CpuSet::new(vec![1])); // in cluster 0
+        let vcpu_affinity = Some(VcpuAffinity::PerVcpu(affinity_map));
+
+        let vcpu_clusters = map_vcpu_clusters(3, &vcpu_affinity, host_clusters.clone()).unwrap();
+
+        assert_eq!(vcpu_clusters.len(), 2);
+        // Cluster 0 should have vCPU 0 and 2
+        assert!(vcpu_clusters[0].contains(&0));
+        assert!(vcpu_clusters[0].contains(&2));
+        assert!(!vcpu_clusters[0].contains(&1));
+        // Cluster 1 should have vCPU 1
+        assert!(vcpu_clusters[1].contains(&1));
+        assert!(!vcpu_clusters[1].contains(&0));
+        assert!(!vcpu_clusters[1].contains(&2));
     }
 }

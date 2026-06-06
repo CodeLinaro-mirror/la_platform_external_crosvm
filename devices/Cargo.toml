@@ -3,6 +3,7 @@ name = "devices"
 version = "0.1.0"
 authors = ["The ChromiumOS Authors"]
 edition = "2021"
+build = "build.rs"
 
 [features]
 android_display = ["gpu_display/android_display"]
@@ -24,16 +25,16 @@ libvda-stub = ["libvda/libvda-stub"]
 net = []
 pvclock = []
 geniezone = []
+halla = []
 usb = []
 vaapi = ["cros-codecs/vaapi", "crc32fast"]
 media = ["virtio-media"]
 video-decoder = []
 video-encoder = []
-minigbm = ["rutabaga_gfx/minigbm"]
-x = ["gpu_display/x", "rutabaga_gfx/x"]
+gbm = ["rutabaga_gfx/gbm"]
+x = ["gpu_display/x"]
 virgl_renderer = ["gpu", "rutabaga_gfx/virgl_renderer"]
 vtpm = ["system_api", "protobuf", "dbus"]
-gfxstream = ["gpu", "gpu_display/gfxstream", "rutabaga_gfx/gfxstream"]
 registered_events = []
 slirp = ["net_util/slirp"]
 slirp-ring-capture = []
@@ -46,7 +47,6 @@ noncoherent-dma = []
 
 [dependencies]
 argh = { workspace = true }
-async-task = "4"
 acpi_tables = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1.36"
@@ -64,7 +64,6 @@ crosvm_cli = { workspace = true }
 data_model = { workspace = true }
 dbus = { version = "0.9.7", features = ["stdfd"], optional = true }
 disk = { workspace = true }
-downcast-rs = "1.2.0"
 enumn = { workspace = true }
 ffmpeg = { workspace = true, optional = true }
 gpu_display = { workspace = true, optional = true }
@@ -75,12 +74,10 @@ libc = { workspace = true }
 libvda = { path = "../media/libvda", optional = true }
 linux_input_sys = { workspace = true }
 metrics = { workspace = true }
-metrics_events = { workspace = true }
 net_util = { workspace = true }
 num-traits = "0.2"
 power_monitor = { workspace = true }
 protobuf = { version = "3.2", optional = true }
-protos = { workspace = true, optional = true }
 rand = { workspace = true }
 remain = { workspace = true }
 resources = { workspace = true }
@@ -89,13 +86,14 @@ serde_json = { workspace = true }
 serde_keyvalue = { workspace = true, features = ["argh_derive"] }
 smallvec = "1.6.1"
 snapshot = { workspace = true }
-static_assertions = "1.1"
+static_assertions = { workspace = true }
 sync = { workspace = true }
 system_api = { workspace = true, optional = true }
 tempfile = "3"
 thiserror = { workspace = true }
 cros_tracing = { workspace = true }
-swap = { workspace = true }
+swap = { workspace = true, optional = true }
+uuid = { version = "1", features = ["v8", "serde"] }
 vmm_vhost = { workspace = true }
 virtio_sys = { workspace = true }
 virtio-media = { version = "0.0.7", optional = true }
@@ -103,6 +101,7 @@ vm_control = { workspace = true }
 vm_memory = { workspace = true }
 zerocopy = { version = "0.8.13", features = ["derive"] }
 ciborium = { workspace = true }
+serde_bytes = "0.11.19"
 
 [target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
 android_audio = { workspace = true }
@@ -116,7 +115,7 @@ usb_util = { workspace = true }
 vfio_sys = { workspace = true }
 vhost = { workspace = true }
 
-[target.'cfg(any(target_arch = "arm", target_arch = "aarch64"))'.dependencies]
+[target.'cfg(target_arch = "aarch64")'.dependencies]
 aarch64_sys_reg = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

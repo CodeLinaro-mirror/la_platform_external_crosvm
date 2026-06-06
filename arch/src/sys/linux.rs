@@ -7,13 +7,15 @@ use std::sync::Arc;
 
 use acpi_tables::aml::Aml;
 use base::syslog;
+use base::warn;
 use base::AsRawDescriptors;
 use base::Tube;
 use devices::Bus;
 use devices::BusDevice;
-use devices::IommuDevType;
+use devices::DevicePowerManager;
 use devices::IrqChip;
 use devices::IrqEventSource;
+use devices::PlatformBusResources;
 use devices::ProxyDevice;
 use devices::VfioPlatformDevice;
 use hypervisor::ProtectionType;
@@ -40,7 +42,7 @@ pub fn add_goldfish_battery(
     amls: &mut Vec<u8>,
     battery_jail: Option<Minijail>,
     mmio_bus: &Bus,
-    irq_chip: &mut dyn IrqChip,
+    irq_chip: &dyn IrqChip,
     irq_num: u32,
     resources: &mut SystemAllocator,
     #[cfg(feature = "swap")] swap_controller: &mut Option<swap::SwapController>,
@@ -134,36 +136,16 @@ pub fn add_goldfish_battery(
     Ok((control_tube, mmio_base))
 }
 
-pub struct PlatformBusResources {
-    pub dt_symbol: String,        // DT symbol (label) assigned to the device
-    pub regions: Vec<(u64, u64)>, // (start address, size)
-    pub irqs: Vec<(u32, u32)>,    // (IRQ number, flags)
-    pub iommus: Vec<(IommuDevType, Option<u32>, Vec<u32>)>, // (IOMMU type, IOMMU identifier, IDs)
-}
-
-impl PlatformBusResources {
-    const IRQ_TRIGGER_EDGE: u32 = 1;
-    const IRQ_TRIGGER_LEVEL: u32 = 4;
-
-    fn new(symbol: String) -> Self {
-        Self {
-            dt_symbol: symbol,
-            regions: vec![],
-            irqs: vec![],
-            iommus: vec![],
-        }
-    }
-}
-
 /// Creates a platform device for use by this Vm.
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub fn generate_platform_bus(
     devices: Vec<(VfioPlatformDevice, Option<Minijail>)>,
-    irq_chip: &mut dyn IrqChip,
+    irq_chip: &dyn IrqChip,
     mmio_bus: &Bus,
     resources: &mut SystemAllocator,
-    vm: &mut impl Vm,
+    vm: &dyn Vm,
     #[cfg(feature = "swap")] swap_controller: &mut Option<swap::SwapController>,
+    dev_pm: &mut Option<DevicePowerManager>,
     protection_type: ProtectionType,
 ) -> Result<
     (
@@ -272,6 +254,24 @@ pub fn generate_platform_bus(
                 .map_err(DeviceRegistrationError::MmioInsert)?;
             device_resources.regions.push((range.0, range.1));
         }
+
+        if let Some(ref mut pm) = dev_pm {
+            let supports_power_management = arced_dev.lock().supports_power_management();
+            match supports_power_management {
+                Err(e) => warn!("Error while detecting PM support, ignoring: {e:#}"),
+                Ok(false) => {}
+                Ok(true) => {
+                    // As we currently restrict one device per vPD and to simplify having a PD ID
+                    // which the VMM, hypervisor, and guest recognize, refer to a PD using the base
+                    // of the MMIO of the device it contains.
+                    let domain_id = ranges.first().unwrap().0.try_into().unwrap();
+                    pm.attach(arced_dev.clone(), domain_id)
+                        .map_err(DeviceRegistrationError::AttachDevicePowerDomain)?;
+                    device_resources.requires_power_domain = true;
+                }
+            }
+        }
+
         bus_dev_resources.push(device_resources);
     }
     Ok((platform_devices, pid_labels, bus_dev_resources))

@@ -8,8 +8,6 @@ use std::collections::BTreeMap;
 use arch::apply_device_tree_overlays;
 use arch::fdt::create_memory_node;
 use arch::DtbOverlay;
-#[cfg(any(target_os = "android", target_os = "linux"))]
-use arch::PlatformBusResources;
 use cros_fdt::Error;
 use cros_fdt::Fdt;
 use cros_fdt::Result;
@@ -19,8 +17,7 @@ use devices::irqchip::AIA_APLIC_SIZE;
 use devices::irqchip::AIA_IMSIC_BASE;
 use devices::PciAddress;
 use devices::PciInterruptPin;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use devices::PlatformBusResources;
 use vm_memory::GuestAddress;
 use vm_memory::GuestMemory;
 
@@ -34,29 +31,29 @@ const PHANDLE_AIA_APLIC: u32 = 2;
 const PHANDLE_AIA_IMSIC: u32 = 3;
 const PHANDLE_CPU_INTC_BASE: u32 = 4;
 
-fn create_cpu_nodes(fdt: &mut Fdt, num_cpus: u32, timebase_frequency: u32) -> Result<()> {
+fn create_cpu_nodes(fdt: &mut Fdt, num_vcpus: u32, timebase_frequency: u32) -> Result<()> {
     let cpus_node = fdt.root_mut().subnode_mut("cpus")?;
     cpus_node.set_prop("#address-cells", 0x1u32)?;
     cpus_node.set_prop("#size-cells", 0x0u32)?;
     cpus_node.set_prop("timebase-frequency", timebase_frequency)?;
 
-    for cpu_id in 0..num_cpus {
-        let cpu_name = format!("cpu@{:x}", cpu_id);
+    for vcpu_id in 0..num_vcpus {
+        let cpu_name = format!("cpu@{vcpu_id:x}");
         let cpu_node = cpus_node.subnode_mut(&cpu_name)?;
         cpu_node.set_prop("device_type", "cpu")?;
         cpu_node.set_prop("compatible", "riscv")?;
         cpu_node.set_prop("mmu-type", "sv48")?;
         cpu_node.set_prop("riscv,isa", "rv64iafdcsu_smaia_ssaia")?;
         cpu_node.set_prop("status", "okay")?;
-        cpu_node.set_prop("reg", cpu_id)?;
-        cpu_node.set_prop("phandle", PHANDLE_CPU0 + cpu_id)?;
+        cpu_node.set_prop("reg", vcpu_id)?;
+        cpu_node.set_prop("phandle", PHANDLE_CPU0 + vcpu_id)?;
 
         // Add interrupt controller node
         let intc_node = cpu_node.subnode_mut("interrupt-controller")?;
         intc_node.set_prop("compatible", "riscv,cpu-intc")?;
         intc_node.set_prop("#interrupt-cells", 1u32)?;
         intc_node.set_prop("interrupt-controller", ())?;
-        intc_node.set_prop("phandle", PHANDLE_CPU_INTC_BASE + cpu_id)?;
+        intc_node.set_prop("phandle", PHANDLE_CPU_INTC_BASE + vcpu_id)?;
     }
     Ok(())
 }
@@ -64,19 +61,16 @@ fn create_cpu_nodes(fdt: &mut Fdt, num_cpus: u32, timebase_frequency: u32) -> Re
 fn create_chosen_node(
     fdt: &mut Fdt,
     cmdline: &str,
-    initrd: Option<(GuestAddress, usize)>,
+    initrd: Option<(GuestAddress, u32)>,
 ) -> Result<()> {
     let chosen_node = fdt.root_mut().subnode_mut("chosen")?;
     chosen_node.set_prop("linux,pci-probe-only", 1u32)?;
     chosen_node.set_prop("bootargs", cmdline)?;
 
-    let mut kaslr_seed_bytes = [0u8; 8];
-    OsRng.fill_bytes(&mut kaslr_seed_bytes);
-    let kaslr_seed = u64::from_le_bytes(kaslr_seed_bytes);
+    let kaslr_seed: u64 = rand::random();
     chosen_node.set_prop("kaslr-seed", kaslr_seed)?;
 
-    let mut rng_seed_bytes = [0u8; 256];
-    OsRng.fill_bytes(&mut rng_seed_bytes);
+    let rng_seed_bytes: [u8; 256] = rand::random();
     chosen_node.set_prop("rng-seed", &rng_seed_bytes)?;
 
     if let Some((initrd_addr, initrd_size)) = initrd {
@@ -93,11 +87,11 @@ fn create_chosen_node(
 // num_sources: number of aplic sources from the aia subsystem
 fn create_aia_node(
     fdt: &mut Fdt,
-    num_cpus: usize,
+    num_vcpus: usize,
     num_ids: usize,
     num_sources: usize,
 ) -> Result<()> {
-    let name = format!("imsics@{:#08x}", AIA_IMSIC_BASE);
+    let name = format!("imsics@{AIA_IMSIC_BASE:#08x}");
     let imsic_node = fdt.root_mut().subnode_mut(&name)?;
     imsic_node.set_prop("compatible", "riscv,imsics")?;
 
@@ -105,7 +99,7 @@ fn create_aia_node(
         0u32,
         AIA_IMSIC_BASE as u32,
         0,
-        aia_imsic_size(num_cpus) as u32,
+        aia_imsic_size(num_vcpus) as u32,
     ];
     imsic_node.set_prop("reg", &regs)?;
     imsic_node.set_prop("#interrupt-cells", 0u32)?;
@@ -115,8 +109,8 @@ fn create_aia_node(
     imsic_node.set_prop("phandle", PHANDLE_AIA_IMSIC)?;
 
     const S_MODE_EXT_IRQ: u32 = 9;
-    let mut cpu_intc_regs: Vec<u32> = Vec::with_capacity(num_cpus * 2);
-    for hart in 0..num_cpus {
+    let mut cpu_intc_regs: Vec<u32> = Vec::with_capacity(num_vcpus * 2);
+    for hart in 0..num_vcpus {
         cpu_intc_regs.push(PHANDLE_CPU_INTC_BASE + hart as u32);
         cpu_intc_regs.push(S_MODE_EXT_IRQ);
     }
@@ -124,11 +118,11 @@ fn create_aia_node(
 
     /* Skip APLIC node if we have no interrupt sources */
     if num_sources > 0 {
-        let name = format!("aplic@{:#08x}", aia_aplic_addr(num_cpus));
+        let name = format!("aplic@{:#08x}", aia_aplic_addr(num_vcpus));
         let aplic_node = fdt.root_mut().subnode_mut(&name)?;
         aplic_node.set_prop("compatible", "riscv,aplic")?;
 
-        let regs = [0u32, aia_aplic_addr(num_cpus) as u32, 0, AIA_APLIC_SIZE];
+        let regs = [0u32, aia_aplic_addr(num_vcpus) as u32, 0, AIA_APLIC_SIZE];
         aplic_node.set_prop("reg", &regs)?;
         aplic_node.set_prop("#interrupt-cells", 2u32)?;
         aplic_node.set_prop("interrupt-controller", ())?;
@@ -263,7 +257,7 @@ fn create_pci_nodes(
 /// * `pci_irqs` - List of PCI device address to PCI interrupt number and pin mappings
 /// * `pci_cfg` - Location of the memory-mapped PCI configuration space.
 /// * `pci_ranges` - Memory ranges accessible via the PCI host controller.
-/// * `num_cpus` - Number of virtual CPUs the guest will have
+/// * `num_vcpus` - Number of virtual CPUs the guest will have
 /// * `fdt_load_offset` - The offset into physical memory for the device tree
 /// * `cmdline` - The kernel commandline
 /// * `initrd` - An optional tuple of initrd guest physical address and size
@@ -274,15 +268,13 @@ pub fn create_fdt(
     pci_irqs: Vec<(PciAddress, u32, PciInterruptPin)>,
     pci_cfg: PciConfigRegion,
     pci_ranges: &[PciRange],
-    #[cfg(any(target_os = "android", target_os = "linux"))] platform_dev_resources: Vec<
-        PlatformBusResources,
-    >,
-    num_cpus: u32,
+    platform_dev_resources: Vec<PlatformBusResources>,
+    num_vcpus: u32,
     fdt_load_offset: u64,
     aia_num_ids: usize,
     aia_num_sources: usize,
     cmdline: &str,
-    initrd: Option<(GuestAddress, usize)>,
+    initrd: Option<(GuestAddress, u32)>,
     timebase_frequency: u32,
     device_tree_overlays: Vec<DtbOverlay>,
 ) -> Result<()> {
@@ -295,17 +287,15 @@ pub fn create_fdt(
     root_node.set_prop("#size-cells", 0x2u32)?;
     create_chosen_node(&mut fdt, cmdline, initrd)?;
     create_memory_node(&mut fdt, guest_mem)?;
-    create_cpu_nodes(&mut fdt, num_cpus, timebase_frequency)?;
-    create_aia_node(&mut fdt, num_cpus as usize, aia_num_ids, aia_num_sources)?;
+    create_cpu_nodes(&mut fdt, num_vcpus, timebase_frequency)?;
+    create_aia_node(&mut fdt, num_vcpus as usize, aia_num_ids, aia_num_sources)?;
     create_pci_nodes(&mut fdt, pci_irqs, pci_cfg, pci_ranges)?;
 
     // Done writing base FDT, now apply DT overlays
     apply_device_tree_overlays(
         &mut fdt,
-        device_tree_overlays,
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        platform_dev_resources,
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        &device_tree_overlays,
+        &platform_dev_resources,
         &BTreeMap::new(),
     )?;
 

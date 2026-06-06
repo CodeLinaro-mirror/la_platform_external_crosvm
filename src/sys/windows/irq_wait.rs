@@ -40,7 +40,7 @@ use vm_control::VmIrqRequest;
 
 pub struct IrqWaitWorker {
     irq_handler_control: Tube,
-    irq_chip: Box<dyn IrqChipArch>,
+    irq_chip: Arc<dyn IrqChipArch>,
     irq_control_tubes: Vec<Tube>,
     sys_allocator: Arc<Mutex<SystemAllocator>>,
 }
@@ -55,7 +55,7 @@ enum Token {
 impl IrqWaitWorker {
     pub fn start(
         irq_handler_control: Tube,
-        irq_chip: Box<dyn IrqChipArch>,
+        irq_chip: Arc<dyn IrqChipArch>,
         irq_control_tubes: Vec<Tube>,
         sys_allocator: Arc<Mutex<SystemAllocator>>,
     ) -> JoinHandle<anyhow::Result<()>> {
@@ -75,12 +75,12 @@ impl IrqWaitWorker {
         wait_ctx: &WaitContext<Token>,
         children: &mut Vec<JoinHandle<Result<()>>>,
         child_control_tubes: &mut Vec<Tube>,
-        irq_chip: Box<dyn IrqChipArch>,
+        irq_chip: Arc<dyn IrqChipArch>,
         irq_frequencies: Arc<Mutex<Vec<u64>>>,
     ) -> Result<Arc<WaitContext<ChildToken>>> {
         let (child_control_tube, child_control_tube_for_child) = Tube::pair().map_err(|e| {
             error!("failed to create IRQ child control tube: {:?}", e);
-            base::Error::from(io::Error::new(io::ErrorKind::Other, e))
+            base::Error::from(io::Error::other(e))
         })?;
         let (child_wait_ctx, child_join_handle) =
             IrqWaitWorkerChild::start(child_control_tube_for_child, irq_chip, irq_frequencies)?;
@@ -105,7 +105,7 @@ impl IrqWaitWorker {
             &wait_ctx,
             &mut children,
             &mut child_control_tubes,
-            self.irq_chip.try_box_clone()?,
+            self.irq_chip.clone(),
             irq_frequencies.clone(),
         )
         .context("failed to create IRQ wait child")?;
@@ -181,8 +181,7 @@ impl IrqWaitWorker {
                                                 token_count += tokens_serviced;
                                             }
                                             unexpected_resp => panic!(
-                                                "got unexpected response: {:?}",
-                                                unexpected_resp
+                                                "got unexpected response: {unexpected_resp:?}"
                                             ),
                                         }
                                     }
@@ -227,7 +226,7 @@ impl IrqWaitWorker {
                                                             .expect("Failed to clone irq event."),
                                                     );
                                                     let source = IrqEventSource {
-                                                        device_id: device_id.try_into()?,
+                                                        device_id,
                                                         queue_id,
                                                         device_name,
                                                     };
@@ -257,7 +256,7 @@ impl IrqWaitWorker {
                                                             // need to add another.
                                                             child_wait_ctx = Self::add_child(
                                                                 &wait_ctx, &mut children, &mut child_control_tubes,
-                                                                irq_chip.try_box_clone()?, irq_frequencies.clone())?;
+                                                                irq_chip.clone(), irq_frequencies.clone())?;
 
                                                         }
                                                         let irqevent =
@@ -330,22 +329,14 @@ impl IrqWaitWorker {
                         let rate = locked_irq_frequencies[**idx] / intr_stat_duration.as_secs();
                         // As the descriptor, use a 64bit int containing two 32bit ids.
                         // low bits: queue_id, high bits: device_id
-                        let descriptor_bytes: [u8; 8] = {
-                            let mut bytes: [u8; 8] = [0; 8];
-                            for (i, byte) in
-                                (source.queue_id as u32).to_le_bytes().iter().enumerate()
-                            {
-                                bytes[i] = *byte
-                            }
-                            let device_id: u32 = source.device_id.into();
-                            for (i, byte) in device_id.to_le_bytes().iter().enumerate() {
-                                bytes[i + 4] = *byte
-                            }
-                            bytes
+                        let descriptor = {
+                            let device_id = source.device_id.metrics_id().to_le() as u64;
+                            let queue_id = (source.queue_id as u32).to_le() as u64;
+                            (queue_id | (device_id << u32::BITS)).to_le() as i64
                         };
                         log_high_frequency_descriptor_event(
                             MetricEventType::Interrupts,
-                            i64::from_le_bytes(descriptor_bytes),
+                            descriptor,
                             rate as i64,
                         );
                         format!("{}({})->{}/s", source.device_name, source.queue_id, rate,)
@@ -413,14 +404,14 @@ enum ChildToken {
 struct IrqWaitWorkerChild {
     wait_ctx: Arc<WaitContext<ChildToken>>,
     irq_handler_control: Tube,
-    irq_chip: Box<dyn IrqChipArch>,
+    irq_chip: Arc<dyn IrqChipArch>,
     irq_frequencies: Arc<Mutex<Vec<u64>>>,
 }
 
 impl IrqWaitWorkerChild {
     fn start(
         irq_handler_control: Tube,
-        irq_chip: Box<dyn IrqChipArch>,
+        irq_chip: Arc<dyn IrqChipArch>,
         irq_frequencies: Arc<Mutex<Vec<u64>>>,
     ) -> Result<(Arc<WaitContext<ChildToken>>, JoinHandle<Result<()>>)> {
         let child_wait_ctx = Arc::new(WaitContext::new()?);

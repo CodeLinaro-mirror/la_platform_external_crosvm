@@ -21,13 +21,13 @@ rust_ffi_shared {
     cargo_pkg_version: "0.1.0",
     crate_root: "src/lib.rs",
     edition: "2021",
-    features: ["audio"],
     rustlibs: [
         "libballoon_control",
         "libbase_rust",
         "liblibc",
         "libswap",
         "libvm_control",
+        "libzerocopy",
     ],
     // The build.rs file compiles the generated C header just as a test, which
     // tricks cargo_embargo into thinking there is a library dependency that
@@ -46,13 +46,13 @@ rust_ffi_static {
     cargo_pkg_version: "0.1.0",
     crate_root: "src/lib.rs",
     edition: "2021",
-    features: ["audio"],
     rustlibs: [
         "libballoon_control",
         "libbase_rust",
         "liblibc",
         "libswap",
         "libvm_control",
+        "libzerocopy",
     ],
     // The build.rs file compiles the generated C header just as a test, which
     // tricks cargo_embargo into thinking there is a library dependency that

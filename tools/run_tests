@@ -4,6 +4,7 @@
 # found in the LICENSE file.
 
 import copy
+import glob
 import os
 from pathlib import Path
 import sys
@@ -94,12 +95,40 @@ class HostTarget(object):
 
 
 class SshTarget(object):
-    def __init__(self, package_archive: Path, remote: Remote):
+    def __init__(self, package_archive: Path, remote: Remote, vm_arch: str):
         console.print("Transfering integration tests package...")
         with record_time("Transfering"):
             remote.scp([package_archive], "")
         with record_time("Unpacking"):
             remote.ssh(cmd("tar xaf", package_archive.name)).fg(style=Styles.live_truncated())
+
+        # Transfer additional libraries for GPU tests.
+        lib_dir = ""
+        if vm_arch == "x86_64":
+            lib_dir = "/usr/lib/x86_64-linux-gnu"
+        elif vm_arch == "aarch64":
+            lib_dir = "/usr/lib/aarch64-linux-gnu"
+
+        if lib_dir:
+            patterns = [
+                f"{lib_dir}/libvirglrenderer.*",
+                f"{lib_dir}/libgbm.so*",
+                f"{lib_dir}/libgfxstream_backend.so*",
+            ]
+            files_to_transfer: list[Path] = []
+            for pattern in patterns:
+                files_to_transfer.extend(Path(p) for p in glob.glob(pattern) if Path(p).is_file())
+
+            if files_to_transfer:
+                console.print(f"Transfering {vm_arch} libraries for GPU tests...")
+                with record_time("Transfering libs"):
+                    remote.ssh(cmd(f"sudo mkdir -p {lib_dir}")).fg(style=Styles.live_truncated())
+                    remote.scp(files_to_transfer, "")
+                    file_names = [Path(f).name for f in files_to_transfer]
+                    remote.ssh(cmd("sudo", "mv", *file_names, lib_dir)).fg(
+                        style=Styles.live_truncated()
+                    )
+
         self.remote_run_cmd = cmd(f"{PACKAGE_NAME}/run.sh").with_color_flag()
         self.remote = remote
 
@@ -179,7 +208,7 @@ def main(
     features: Optional[str] = None,
     no_parallel: bool = False,
     repetitions: int = 1,
-    retries: int = 2,
+    retries: Optional[int] = None,
 ):
     """
     Runs all crosvm tests
@@ -313,22 +342,22 @@ def main(
         # Start VM ahead of time but don't wait for it to boot.
         testvm.up(get_vm_arch(triple))
 
+    riscv_exclude_args = []
+    if triple == Triple.from_shorthand("riscv64"):
+        riscv_exclude_args = ["--exclude=" + s for s in DO_NOT_BUILD_RISCV64]
+
     nextest_args = [
         f"--profile={profile}" if profile else None,
         "--verbose" if verbose() else None,
-    ]
-
-    console.print()
-    console.rule("Building tests")
-
-    if triple == Triple.from_shorthand("riscv64"):
-        nextest_args += ["--exclude=" + s for s in DO_NOT_BUILD_RISCV64]
+    ] + riscv_exclude_args
 
     nextest_run = configure_cargo(
         cmd("cargo nextest run"), triple, features, no_default_features
     ).with_args(*nextest_args)
 
-    with record_time("Build"):
+    console.print()
+    console.rule("Building tests")
+    with record_time("Build tests"):
         returncode = nextest_run.with_args("--no-run").fg(
             style=Styles.live_truncated(), check=False
         )
@@ -347,12 +376,39 @@ def main(
                     console.rule(f"Round {i}", style="grey")
 
                 returncode = nextest_run.with_args(
-                    f"--lib --bins --retries={retries}", *unit_test_filter.to_args()
+                    "--lib --bins",
+                    f"--retries={retries}" if retries is not None else None,
+                    *unit_test_filter.to_args(),
                 ).fg(style=Styles.live_truncated(), check=False)
                 if returncode != 0:
                     sys.exit(returncode)
 
     if dut:
+        console.print()
+        console.rule("Building crosvm binary for e2e tests")
+        with record_time("Build crosvm binary"):
+            cargo_build = configure_cargo(
+                cmd("cargo build -p crosvm"), triple, features, no_default_features
+            ).with_args(*riscv_exclude_args)
+            returncode = cargo_build.fg(style=Styles.live_truncated(), check=False)
+            if returncode != 0:
+                sys.exit(returncode)
+
+        # Getting crosvm binary's path
+        cargo_metadata = (
+            cmd("cargo metadata --format-version=1 --no-deps")
+            .with_args(
+                "--no-default-features" if no_default_features else None,
+                f"--features={features}" if features else None,
+            )
+            .with_color_flag()
+            .with_envs(triple.get_cargo_env())
+        )
+        json_result = cargo_metadata.json()
+        if not json_result:
+            raise Exception(f"Failed to get cargo metadata")
+        crosvm_bin_path = f"{json_result['target_directory']}/{triple}/debug/crosvm"
+
         package_dir = triple.target_dir / PACKAGE_NAME
         package_archive = package_dir.with_suffix(".tar.zst")
         nextest_package = configure_cargo(
@@ -375,6 +431,7 @@ def main(
         with record_time("Packing"):
             nextest_package(
                 "--test *",
+                f"--bin {crosvm_bin_path}",
                 f"-d {package_dir}",
                 f"-o {package_archive}" if dut != "host" else None,
                 "--no-strip" if no_strip else None,
@@ -386,9 +443,10 @@ def main(
         if dut == "host":
             target = HostTarget(package_dir)
         elif dut == "vm":
-            testvm.up(get_vm_arch(triple), wait=True)
-            remote = Remote("localhost", testvm.ssh_opts(get_vm_arch(triple)))
-            target = SshTarget(package_archive, remote)
+            vm_arch = get_vm_arch(triple)
+            testvm.up(vm_arch, wait=True)
+            remote = Remote("localhost", testvm.ssh_opts(vm_arch))
+            target = SshTarget(package_archive, remote, vm_arch)
 
         console.print()
         console.rule("Running integration tests")
@@ -400,7 +458,7 @@ def main(
                     [
                         *test_filter.to_args(),
                         *nextest_args,
-                        f"--retries={retries}",
+                        f"--retries={retries}" if retries is not None else None,
                         "--test-threads=1" if no_parallel else None,
                     ]
                 )

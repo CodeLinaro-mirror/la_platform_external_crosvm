@@ -6,7 +6,6 @@
 
 //! Emulates virtual and hardware devices.
 
-pub mod ac_adapter;
 pub mod acpi;
 pub mod bat;
 mod bus;
@@ -19,12 +18,15 @@ mod fw_cfg;
 mod i8042;
 mod irq_event;
 pub mod irqchip;
+mod mock;
 mod pci;
 mod pflash;
 pub mod pl030;
 pub mod pmc_virt;
+mod power;
 mod serial;
 pub mod serial_device;
+mod smccc_trng;
 mod suspendable;
 mod sys;
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -90,8 +92,8 @@ pub use self::i8042::I8042Device;
 pub use self::irq_event::IrqEdgeEvent;
 pub use self::irq_event::IrqLevelEvent;
 pub use self::irqchip::*;
+pub use self::mock::MockDevice;
 pub use self::pci::BarRange;
-pub use self::pci::CrosvmDeviceId;
 pub use self::pci::GpeScope;
 #[cfg(feature = "pci-hotplug")]
 pub use self::pci::HotPluggable;
@@ -123,12 +125,15 @@ pub use self::pflash::Pflash;
 pub use self::pflash::PflashParameters;
 pub use self::pl030::Pl030;
 pub use self::pmc_virt::VirtualPmc;
+pub use self::power::hvc::HvcDevicePowerManager;
+pub use self::power::DevicePowerManager;
 pub use self::serial::Serial;
 pub use self::serial_device::Error as SerialError;
 pub use self::serial_device::SerialDevice;
 pub use self::serial_device::SerialHardware;
 pub use self::serial_device::SerialParameters;
 pub use self::serial_device::SerialType;
+pub use self::smccc_trng::SmcccTrng;
 pub use self::suspendable::DeviceState;
 pub use self::suspendable::Suspendable;
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -160,7 +165,6 @@ cfg_if::cfg_if! {
             VfioPciDevice,
         };
         pub use self::platform::VfioPlatformDevice;
-        pub use self::ac_adapter::AcAdapter;
         pub use self::proxy::ChildProcIntf;
         pub use self::proxy::Error as ProxyError;
         pub use self::proxy::ProxyDevice;
@@ -203,6 +207,29 @@ pub enum IommuDevType {
     CoIommu,
     #[serde(rename = "pkvm-iommu")]
     PkvmPviommu,
+}
+
+pub struct PlatformBusResources {
+    pub dt_symbol: String,        // DT symbol (label) assigned to the device
+    pub regions: Vec<(u64, u64)>, // (start address, size)
+    pub irqs: Vec<(u32, u32)>,    // (IRQ number, flags)
+    pub iommus: Vec<(IommuDevType, Option<u32>, Vec<u32>)>, // (IOMMU type, IOMMU identifier, IDs)
+    pub requires_power_domain: bool,
+}
+
+impl PlatformBusResources {
+    pub const IRQ_TRIGGER_EDGE: u32 = 1;
+    pub const IRQ_TRIGGER_LEVEL: u32 = 4;
+
+    pub fn new(symbol: String) -> Self {
+        Self {
+            dt_symbol: symbol,
+            regions: vec![],
+            irqs: vec![],
+            iommus: vec![],
+            requires_power_domain: false,
+        }
+    }
 }
 
 // Thread that handles commands sent to devices - such as snapshot, sleep, suspend

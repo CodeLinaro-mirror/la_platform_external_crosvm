@@ -20,18 +20,19 @@ use base::debug;
 use base::error;
 use base::Event;
 use base::SharedMemory;
+use hypervisor::HypercallAbi;
 use remain::sorted;
 use serde::Deserialize;
 use serde::Serialize;
 use snapshot::AnySnapshot;
 use sync::Mutex;
 use thiserror::Error;
+use vm_control::DeviceId;
 
 #[cfg(feature = "stats")]
 use crate::bus_stats::BusOperation;
 #[cfg(feature = "stats")]
 use crate::BusStatistics;
-use crate::DeviceId;
 use crate::PciAddress;
 use crate::PciDevice;
 use crate::Suspendable;
@@ -52,7 +53,7 @@ pub struct BusAccessInfo {
 // Implement `Display` for `MinMax`.
 impl std::fmt::Display for BusAccessInfo {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{:?}", self)
+        write!(f, "{self:?}")
     }
 }
 
@@ -81,22 +82,20 @@ pub struct ConfigWriteResult {
 pub enum BusType {
     Mmio,
     Io,
+    Hypercall,
 }
 
 /// Trait for devices that respond to reads or writes in an arbitrary address space.
-///
-/// The device does not care where it exists in address space as each method is only given an offset
-/// into its allocated portion of address space.
 #[allow(unused_variables)]
 pub trait BusDevice: Send + Suspendable {
     /// Returns a label suitable for debug output.
     fn debug_label(&self) -> String;
     /// Returns a unique id per device type suitable for metrics gathering.
     fn device_id(&self) -> DeviceId;
-    /// Reads at `offset` from this device
-    fn read(&mut self, offset: BusAccessInfo, data: &mut [u8]) {}
-    /// Writes at `offset` into this device
-    fn write(&mut self, offset: BusAccessInfo, data: &[u8]) {}
+    /// Performs a read access to this device, based on `info`.
+    fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {}
+    /// Performs a write access to this device, based on `info`.
+    fn write(&mut self, info: BusAccessInfo, data: &[u8]) {}
     /// Sets a register in the configuration space. Only used by PCI.
     /// * `reg_idx` - The index of the config register to modify.
     /// * `offset` - Offset in to the register.
@@ -151,9 +150,48 @@ pub trait BusDevice: Send + Suspendable {
     /// Invoked when the device is destroyed
     fn destroy_device(&mut self) {}
 
+    /// Supports runtime power_on()/power_off()
+    fn supports_power_management(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// Returns whether the device starts powered on.
+    fn initial_power_state(&self) -> bool {
+        // Most devices should start on, in particular if they don't support PM.
+        true
+    }
+
+    /// Powers the device on.
+    fn power_on(&mut self) -> anyhow::Result<()> {
+        Err(anyhow!(
+            "power_on not implemented for {}",
+            std::any::type_name::<Self>()
+        ))
+    }
+
+    /// Powers the device off.
+    fn power_off(&mut self) -> anyhow::Result<()> {
+        Err(anyhow!(
+            "power_off not implemented for {}",
+            std::any::type_name::<Self>()
+        ))
+    }
+
     /// Returns the secondary bus number if this bus device is pci bridge
     fn is_bridge(&self) -> Option<u8> {
         None
+    }
+
+    /// Handles a hypercall. Only used by hypercall-based devices.
+    ///
+    /// # Returns
+    /// Ok(()) or Err(_) depending on whether an error occurred. Either way, the ABI-specific
+    /// result for the guest is stored in `abi`, even on failure.
+    fn handle_hypercall(&self, abi: &mut HypercallAbi) -> anyhow::Result<()> {
+        Err(anyhow!(
+            "handle_hypercall not implemented for {}",
+            std::any::type_name::<Self>()
+        ))
     }
 }
 
@@ -272,7 +310,7 @@ pub trait BusDeviceObj {
 }
 
 #[sorted]
-#[derive(Error, Debug)]
+#[derive(Error, Debug, PartialEq)]
 pub enum Error {
     #[error("Bus Range not found")]
     Empty,
@@ -411,8 +449,8 @@ impl Bus {
         let mut seen_ptrs = BTreeSet::new();
         self.devices
             .lock()
-            .iter()
-            .map(|(_, bus_entry)| bus_entry.device.clone())
+            .values()
+            .map(|bus_entry| bus_entry.device.clone())
             .filter(|dev| match dev {
                 BusDeviceEntry::OuterSync(dev) => seen_ptrs.insert(Arc::as_ptr(dev) as *const u8),
                 BusDeviceEntry::InnerSync(dev) => seen_ptrs.insert(Arc::as_ptr(dev) as *const u8),
@@ -432,7 +470,7 @@ impl Bus {
         let mut choose_key = |debug_label: String| -> String {
             let label = debug_label.replace(char::is_whitespace, "-");
             let id = next_ids.entry(label.clone()).or_default();
-            let key = format!("{}-{}", label, id);
+            let key = format!("{label}-{id}");
             *id += 1;
             key
         };
@@ -587,10 +625,12 @@ impl Bus {
                 BusRange { base, len },
                 BusEntry {
                     #[cfg(feature = "stats")]
-                    index: self
-                        .stats
-                        .lock()
-                        .next_device_index(name, device_id.into(), base, len),
+                    index: self.stats.lock().next_device_index(
+                        name,
+                        device_id.metrics_id(),
+                        base,
+                        len,
+                    ),
                     device: BusDeviceEntry::OuterSync(device),
                 },
             )
@@ -642,7 +682,7 @@ impl Bus {
                     #[cfg(feature = "stats")]
                     index: self.stats.lock().next_device_index(
                         device.debug_label(),
-                        device.device_id().into(),
+                        device.device_id().metrics_id(),
                         base,
                         len,
                     ),
@@ -767,6 +807,22 @@ impl Bus {
         }
         device_index.is_some()
     }
+
+    /// Handles a guest hypercall.
+    ///
+    /// # Returns
+    /// Ok(()) or Err(_) depending on whether an error occurred. Either way, the ABI-specific
+    /// result for the guest is stored in `abi`, even on failure.
+    pub fn handle_hypercall(&self, abi: &mut HypercallAbi) -> anyhow::Result<()> {
+        let id = abi.hypercall_id().try_into().unwrap();
+        let (_, _, entry) = self
+            .get_device(id)
+            .with_context(|| format!("Unknown hypercall {id:#x}"))?;
+        match &entry.device {
+            BusDeviceEntry::OuterSync(dev) => dev.lock().handle_hypercall(abi),
+            BusDeviceEntry::InnerSync(dev) => dev.handle_hypercall(abi),
+        }
+    }
 }
 
 impl Default for Bus {
@@ -778,42 +834,12 @@ impl Default for Bus {
 #[cfg(test)]
 mod tests {
     use anyhow::Result as AnyhowResult;
+    use vm_control::PlatformDeviceId;
 
     use super::*;
-    use crate::pci::CrosvmDeviceId;
     use crate::suspendable::Suspendable;
     use crate::suspendable_tests;
-
-    #[derive(Copy, Clone, Serialize, Deserialize, Eq, PartialEq, Debug)]
-    struct DummyDevice;
-
-    impl BusDevice for DummyDevice {
-        fn device_id(&self) -> DeviceId {
-            CrosvmDeviceId::Cmos.into()
-        }
-        fn debug_label(&self) -> String {
-            "dummy device".to_owned()
-        }
-    }
-
-    impl Suspendable for DummyDevice {
-        fn snapshot(&mut self) -> AnyhowResult<AnySnapshot> {
-            AnySnapshot::to_any(self).context("error serializing")
-        }
-
-        fn restore(&mut self, data: AnySnapshot) -> AnyhowResult<()> {
-            *self = AnySnapshot::from_any(data).context("error deserializing")?;
-            Ok(())
-        }
-
-        fn sleep(&mut self) -> AnyhowResult<()> {
-            Ok(())
-        }
-
-        fn wake(&mut self) -> AnyhowResult<()> {
-            Ok(())
-        }
-    }
+    use crate::MockDevice;
 
     #[derive(Copy, Clone, Serialize, Deserialize, Eq, PartialEq, Debug)]
     struct ConstantDevice {
@@ -822,7 +848,7 @@ mod tests {
 
     impl BusDevice for ConstantDevice {
         fn device_id(&self) -> DeviceId {
-            CrosvmDeviceId::Cmos.into()
+            PlatformDeviceId::Cmos.into()
         }
 
         fn debug_label(&self) -> String {
@@ -878,42 +904,154 @@ mod tests {
     #[test]
     fn bus_insert() {
         let bus = Bus::new(BusType::Io);
-        let dummy = Arc::new(Mutex::new(DummyDevice));
-        assert!(bus.insert(dummy.clone(), 0x10, 0).is_err());
-        assert!(bus.insert(dummy.clone(), 0x10, 0x10).is_ok());
-        assert!(bus.insert(dummy.clone(), 0x0f, 0x10).is_err());
-        assert!(bus.insert(dummy.clone(), 0x10, 0x10).is_err());
-        assert!(bus.insert(dummy.clone(), 0x10, 0x15).is_err());
-        assert!(bus.insert(dummy.clone(), 0x12, 0x15).is_err());
-        assert!(bus.insert(dummy.clone(), 0x12, 0x01).is_err());
-        assert!(bus.insert(dummy.clone(), 0x0, 0x20).is_err());
-        assert!(bus.insert(dummy.clone(), 0x20, 0x05).is_ok());
-        assert!(bus.insert(dummy.clone(), 0x25, 0x05).is_ok());
-        assert!(bus.insert(dummy, 0x0, 0x10).is_ok());
+        let dev = Arc::new(Mutex::new(MockDevice::new()));
+        assert_eq!(
+            bus.insert(dev.clone(), 0x10, 0),
+            Err(Error::Overlap {
+                base: 0x10,
+                len: 0,
+                other_base: 0,
+                other_len: 0
+            })
+        );
+        assert_eq!(bus.insert(dev.clone(), 0x10, 0x10), Ok(()));
+        assert_eq!(
+            bus.insert(dev.clone(), 0x0f, 0x10),
+            Err(Error::Overlap {
+                base: 0x0f,
+                len: 0x10,
+                other_base: 0x10,
+                other_len: 0x10
+            })
+        );
+        assert_eq!(
+            bus.insert(dev.clone(), 0x10, 0x10),
+            Err(Error::Overlap {
+                base: 0x10,
+                len: 0x10,
+                other_base: 0x10,
+                other_len: 0x10
+            })
+        );
+        assert_eq!(
+            bus.insert(dev.clone(), 0x10, 0x15),
+            Err(Error::Overlap {
+                base: 0x10,
+                len: 0x15,
+                other_base: 0x10,
+                other_len: 0x10
+            })
+        );
+        assert_eq!(
+            bus.insert(dev.clone(), 0x12, 0x15),
+            Err(Error::Overlap {
+                base: 0x12,
+                len: 0x15,
+                other_base: 0x10,
+                other_len: 0x10
+            })
+        );
+        assert_eq!(
+            bus.insert(dev.clone(), 0x12, 0x01),
+            Err(Error::Overlap {
+                base: 0x12,
+                len: 0x01,
+                other_base: 0x10,
+                other_len: 0x10
+            })
+        );
+        assert_eq!(
+            bus.insert(dev.clone(), 0x0, 0x20),
+            Err(Error::Overlap {
+                base: 0x0,
+                len: 0x20,
+                other_base: 0x10,
+                other_len: 0x10
+            })
+        );
+        assert_eq!(bus.insert(dev.clone(), 0x20, 0x05), Ok(()));
+        assert_eq!(bus.insert(dev.clone(), 0x25, 0x05), Ok(()));
+        assert_eq!(bus.insert(dev, 0x0, 0x10), Ok(()));
     }
 
     #[test]
     fn bus_insert_full_addr() {
         let bus = Bus::new(BusType::Io);
-        let dummy = Arc::new(Mutex::new(DummyDevice));
-        assert!(bus.insert(dummy.clone(), 0x10, 0).is_err());
-        assert!(bus.insert(dummy.clone(), 0x10, 0x10).is_ok());
-        assert!(bus.insert(dummy.clone(), 0x0f, 0x10).is_err());
-        assert!(bus.insert(dummy.clone(), 0x10, 0x10).is_err());
-        assert!(bus.insert(dummy.clone(), 0x10, 0x15).is_err());
-        assert!(bus.insert(dummy.clone(), 0x12, 0x15).is_err());
-        assert!(bus.insert(dummy.clone(), 0x12, 0x01).is_err());
-        assert!(bus.insert(dummy.clone(), 0x0, 0x20).is_err());
-        assert!(bus.insert(dummy.clone(), 0x20, 0x05).is_ok());
-        assert!(bus.insert(dummy.clone(), 0x25, 0x05).is_ok());
-        assert!(bus.insert(dummy, 0x0, 0x10).is_ok());
+        let dev = Arc::new(Mutex::new(MockDevice::new()));
+        assert_eq!(
+            bus.insert(dev.clone(), 0x10, 0),
+            Err(Error::Overlap {
+                base: 0x10,
+                len: 0,
+                other_base: 0,
+                other_len: 0
+            })
+        );
+        assert_eq!(bus.insert(dev.clone(), 0x10, 0x10), Ok(()));
+        assert_eq!(
+            bus.insert(dev.clone(), 0x0f, 0x10),
+            Err(Error::Overlap {
+                base: 0x0f,
+                len: 0x10,
+                other_base: 0x10,
+                other_len: 0x10
+            })
+        );
+        assert_eq!(
+            bus.insert(dev.clone(), 0x10, 0x10),
+            Err(Error::Overlap {
+                base: 0x10,
+                len: 0x10,
+                other_base: 0x10,
+                other_len: 0x10
+            })
+        );
+        assert_eq!(
+            bus.insert(dev.clone(), 0x10, 0x15),
+            Err(Error::Overlap {
+                base: 0x10,
+                len: 0x15,
+                other_base: 0x10,
+                other_len: 0x10
+            })
+        );
+        assert_eq!(
+            bus.insert(dev.clone(), 0x12, 0x15),
+            Err(Error::Overlap {
+                base: 0x12,
+                len: 0x15,
+                other_base: 0x10,
+                other_len: 0x10
+            })
+        );
+        assert_eq!(
+            bus.insert(dev.clone(), 0x12, 0x01),
+            Err(Error::Overlap {
+                base: 0x12,
+                len: 0x01,
+                other_base: 0x10,
+                other_len: 0x10
+            })
+        );
+        assert_eq!(
+            bus.insert(dev.clone(), 0x0, 0x20),
+            Err(Error::Overlap {
+                base: 0x0,
+                len: 0x20,
+                other_base: 0x10,
+                other_len: 0x10
+            })
+        );
+        assert_eq!(bus.insert(dev.clone(), 0x20, 0x05), Ok(()));
+        assert_eq!(bus.insert(dev.clone(), 0x25, 0x05), Ok(()));
+        assert_eq!(bus.insert(dev, 0x0, 0x10), Ok(()));
     }
 
     #[test]
     fn bus_read_write() {
         let bus = Bus::new(BusType::Io);
-        let dummy = Arc::new(Mutex::new(DummyDevice));
-        assert!(bus.insert(dummy, 0x10, 0x10).is_ok());
+        let dev = Arc::new(Mutex::new(MockDevice::new()));
+        assert_eq!(bus.insert(dev, 0x10, 0x10), Ok(()));
         assert!(bus.read(0x10, &mut [0, 0, 0, 0]));
         assert!(bus.write(0x10, &[0, 0, 0, 0]));
         assert!(bus.read(0x11, &mut [0, 0, 0, 0]));
@@ -929,10 +1067,10 @@ mod tests {
     #[test]
     fn bus_read_write_values() {
         let bus = Bus::new(BusType::Io);
-        let dummy = Arc::new(Mutex::new(ConstantDevice {
+        let dev = Arc::new(Mutex::new(ConstantDevice {
             uses_full_addr: false,
         }));
-        assert!(bus.insert(dummy, 0x10, 0x10).is_ok());
+        assert_eq!(bus.insert(dev, 0x10, 0x10), Ok(()));
 
         let mut values = [0, 1, 2, 3];
         assert!(bus.read(0x10, &mut values));
@@ -946,10 +1084,10 @@ mod tests {
     #[test]
     fn bus_read_write_full_addr_values() {
         let bus = Bus::new(BusType::Io);
-        let dummy = Arc::new(Mutex::new(ConstantDevice {
+        let dev = Arc::new(Mutex::new(ConstantDevice {
             uses_full_addr: true,
         }));
-        assert!(bus.insert(dummy, 0x10, 0x10).is_ok());
+        assert_eq!(bus.insert(dev, 0x10, 0x10), Ok(()));
 
         let mut values = [0u8; 4];
         assert!(bus.read(0x10, &mut values));

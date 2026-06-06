@@ -71,7 +71,7 @@ pub struct HostWindowSpace;
 pub enum HostDisplayWrapper {
     Uninitialized,
     #[cfg(feature = "vulkan_display")]
-    Initialized(HostDisplay),
+    Initialized(Box<HostDisplay>),
 }
 
 pub struct DisplayWin {
@@ -167,7 +167,9 @@ impl DisplayWin {
                             .map(create_display_closure)
                             .transpose()?;
                         let host_display = match host_display {
-                            Some(host_display) => HostDisplayWrapper::Initialized(host_display),
+                            Some(host_display) => {
+                                HostDisplayWrapper::Initialized(Box::new(host_display))
+                            }
                             None => HostDisplayWrapper::Uninitialized,
                         };
                         let host_display = Arc::new(Mutex::new(host_display));
@@ -341,6 +343,9 @@ impl DisplayT for DisplayWin {
                         DisplayExternalResourceImport::Dmabuf { .. } => {
                             bail!("gpu_display_win does not support importing dmabufs")
                         }
+                        DisplayExternalResourceImport::AHardwareBuffer { .. } => {
+                            bail!("gpu_display_win does not support importing AHardwareBuffers")
+                        }
                     }
                     Ok(())
                 }
@@ -355,14 +360,13 @@ impl DisplayT for DisplayWin {
     }
 
     #[allow(unused_variables)]
-    fn release_import(&mut self, surface_id: u32, import_id: u32) -> anyhow::Result<()> {
+    fn release_import(&mut self, surface_id: u32, import_id: u32) {
         #[cfg(feature = "vulkan_display")]
         if let Some(host_display) = self.host_displays.get(&surface_id) {
             if let HostDisplayWrapper::Initialized(ref mut host_display) = *host_display.lock() {
                 host_display.delete_imported_image_or_semaphore(import_id);
             }
         }
-        Ok(())
     }
 }
 
@@ -375,8 +379,7 @@ impl SysDisplayT for DisplayWin {
         self.import_event_device_internal(event_device_id, event_device)
             .map_err(|e| {
                 GpuDisplayError::FailedEventDeviceImport(format!(
-                    "Failed to import event device (ID: {}): {:?}",
-                    event_device_id, e
+                    "Failed to import event device (ID: {event_device_id}): {e:?}"
                 ))
             })
     }

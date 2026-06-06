@@ -22,7 +22,6 @@ rust_proc_macro {
     edition: "2021",
     rustlibs: [
         "libargh",
-        "libproc_macro2",
         "libquote",
         "libsyn",
     ],

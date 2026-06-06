@@ -17,8 +17,6 @@ use anyhow::bail;
 use anyhow::Context;
 use anyhow::Error;
 use arch::RunnableLinuxVm;
-use arch::VcpuArch;
-use arch::VmArch;
 use base::AsRawDescriptor;
 use base::Event;
 use base::EventToken;
@@ -68,7 +66,7 @@ struct WorkerClient {
     command_sender: mpsc::Sender<WorkerCommand>,
     /// response channel from worker
     response_receiver: mpsc::Receiver<WorkerResponse>,
-    _worker_thread: WorkerThread<Result<()>>,
+    _worker_thread: WorkerThread<()>,
 }
 
 impl WorkerClient {
@@ -79,16 +77,17 @@ impl WorkerClient {
         let control_evt = Event::new()?;
         let control_evt_cpy = control_evt.try_clone()?;
         let worker_thread = WorkerThread::start("pcihp_mgr_workr", move |kill_evt| {
-            let mut worker = PciHotPlugWorker::new(
+            if let Err(e) = PciHotPlugWorker::new(
                 rootbus_controller,
                 command_receiver,
                 response_sender,
                 control_evt_cpy,
                 &kill_evt,
-            )?;
-            worker.run(kill_evt).inspect_err(|e| {
-                error!("Worker exited with error: {:?}", e);
-            })
+            )
+            .and_then(move |mut worker| worker.run(kill_evt))
+            {
+                error!("PciHotPlugManager worker failed: {e:#}");
+            }
         });
         Ok(WorkerClient {
             control_evt,
@@ -539,7 +538,7 @@ impl PciHotPlugWorker {
         Ok(*self
             .port_state_map
             .get(&pci_address)
-            .context(format!("Cannot find port state on {}", pci_address))?)
+            .with_context(|| format!("Cannot find port state on {pci_address}"))?)
     }
 
     fn set_port_state(&mut self, pci_address: PciAddress, port_state: PortState) -> Result<()> {
@@ -791,10 +790,10 @@ impl PciHotPlugManager {
     /// hotplugs up to 8 PCI devices as "functions of a device" (in PCI Bus Device Function sense).
     ///
     /// returns the bus number of the bus on success.
-    pub fn hotplug_device<V: VmArch, Vcpu: VcpuArch>(
+    pub fn hotplug_device(
         &mut self,
         resource_carriers: Vec<ResourceCarrier>,
-        linux: &mut RunnableLinuxVm<V, Vcpu>,
+        linux: &mut RunnableLinuxVm,
         resources: &mut SystemAllocator,
     ) -> Result<u8> {
         let worker_client = self
@@ -835,7 +834,7 @@ impl PciHotPlugManager {
                 .context("make proxy device")?;
             let device_id = proxy_device.lock().device_id();
             let device_name = proxy_device.lock().debug_label();
-            linux.irq_chip.as_irq_chip_mut().register_level_irq_event(
+            linux.irq_chip.register_level_irq_event(
                 irq_num,
                 &irq_evt,
                 IrqEventSource {
@@ -868,10 +867,10 @@ impl PciHotPlugManager {
     }
 
     /// Removes all hotplugged devices on the hotplug bus.
-    pub fn remove_hotplug_device<V: VmArch, Vcpu: VcpuArch>(
+    pub fn remove_hotplug_device(
         &mut self,
         bus: u8,
-        linux: &mut RunnableLinuxVm<V, Vcpu>,
+        linux: &mut RunnableLinuxVm,
         resources: &mut SystemAllocator,
     ) -> Result<()> {
         let worker_client = self
@@ -881,7 +880,7 @@ impl PciHotPlugManager {
         let pci_address = self
             .bus_address_map
             .get(&bus)
-            .context(format!("Port {} is not known", &bus))?;
+            .with_context(|| format!("Port {} is not known", &bus))?;
         match worker_client.send_worker_command(WorkerCommand::GetPortState(*pci_address))? {
             WorkerResponse::GetPortStateOk(PortState::Occupied(_)) => {}
             WorkerResponse::GetPortStateOk(PortState::Empty(_)) => {
@@ -905,7 +904,7 @@ impl PciHotPlugManager {
         let port_stub = self
             .port_stubs
             .get_mut(pci_address)
-            .context(format!("Port {} is not known", &bus))?;
+            .with_context(|| format!("Port {} is not known", &bus))?;
         for (downstream_address, recoverable_resource) in port_stub.devices.drain() {
             // port_stub.port does not have remove_hotplug_device method, as devices are removed
             // when hot_unplug is called.
@@ -924,11 +923,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use devices::DeviceId;
-    use devices::Suspendable;
-    use serde::Deserialize;
-    use serde::Serialize;
-    use snapshot::AnySnapshot;
+    use devices::MockDevice;
 
     use super::*;
 
@@ -959,37 +954,6 @@ mod tests {
                 event.reset().unwrap();
                 event.signal().unwrap();
             }
-        }
-    }
-
-    #[derive(Copy, Clone, Serialize, Deserialize, Eq, PartialEq, Debug)]
-    struct MockDevice;
-
-    impl Suspendable for MockDevice {
-        fn snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
-            AnySnapshot::to_any(self).context("error serializing")
-        }
-
-        fn restore(&mut self, data: AnySnapshot) -> anyhow::Result<()> {
-            *self = AnySnapshot::from_any(data).context("error deserializing")?;
-            Ok(())
-        }
-
-        fn sleep(&mut self) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        fn wake(&mut self) -> anyhow::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl BusDevice for MockDevice {
-        fn device_id(&self) -> DeviceId {
-            DeviceId::try_from(0xdead_beef).unwrap()
-        }
-        fn debug_label(&self) -> String {
-            "mock device".to_owned()
         }
     }
 
@@ -1076,7 +1040,7 @@ mod tests {
         let device_a = GuestDeviceStub {
             pci_addr: downstream_addr_a,
             key: hotplug_key_a,
-            device: Arc::new(Mutex::new(MockDevice)),
+            device: Arc::new(Mutex::new(MockDevice::new())),
         };
         let hotplug_command_a =
             SignalHotPlugCommand::new(upstream_addr_a, [device_a].to_vec()).unwrap();
@@ -1099,7 +1063,7 @@ mod tests {
         let device_b = GuestDeviceStub {
             pci_addr: downstream_addr_b,
             key: hotplug_key_b,
-            device: Arc::new(Mutex::new(MockDevice)),
+            device: Arc::new(Mutex::new(MockDevice::new())),
         };
         let hotplug_command_b =
             SignalHotPlugCommand::new(upstream_addr_b, [device_b].to_vec()).unwrap();
@@ -1122,7 +1086,7 @@ mod tests {
         let device_c = GuestDeviceStub {
             pci_addr: downstream_addr_c,
             key: hotplug_key_c,
-            device: Arc::new(Mutex::new(MockDevice)),
+            device: Arc::new(Mutex::new(MockDevice::new())),
         };
         let hotplug_command_c =
             SignalHotPlugCommand::new(upstream_addr_c, [device_c].to_vec()).unwrap();
@@ -1269,7 +1233,7 @@ mod tests {
         let device = GuestDeviceStub {
             pci_addr: downstream_addr,
             key: hotplug_key,
-            device: Arc::new(Mutex::new(MockDevice)),
+            device: Arc::new(Mutex::new(MockDevice::new())),
         };
         let hotplug_command = SignalHotPlugCommand::new(upstream_addr, [device].to_vec()).unwrap();
         let port = new_port(bus);
@@ -1383,7 +1347,7 @@ mod tests {
         let device = GuestDeviceStub {
             pci_addr: downstream_addr,
             key: hotplug_key,
-            device: Arc::new(Mutex::new(MockDevice)),
+            device: Arc::new(Mutex::new(MockDevice::new())),
         };
         let hotplug_command = SignalHotPlugCommand::new(upstream_addr, [device].to_vec()).unwrap();
         let port = new_port(bus);

@@ -5,9 +5,9 @@ authors = ["The ChromiumOS Authors"]
 edition = "2021"
 
 [features]
-audio = ["vm_control/audio"]
-pci-hotplug = ["vm_control/pci-hotplug"]
-registered_events = ["vm_control/registered_events"]
+# STOP: You probably don't want to add a feature here. The ABI of this lib
+# shouldn't vary based on features. The socket protocol, while not stable,
+# doesn't have a good reason to vary either.
 
 [lib]
 crate-type = ["cdylib", "staticlib"]
@@ -18,6 +18,7 @@ base = { workspace = true }
 libc = { workspace = true }
 swap = { path = "../swap", default-features = false }
 vm_control = { workspace = true, features = [ "balloon" ] }
+zerocopy = { version = "0.8.13", features = ["derive"] }
 
 [build-dependencies]
 anyhow = { workspace = true }

@@ -30,7 +30,7 @@ luci.project(
                 "role/swarming.taskTriggerer",
                 "role/buildbucket.owner",
             ],
-            groups = "mdb/crosvm-acl-luci-admin",
+            groups = "google/crosvm-acl-luci-admin@twosync.google.com",
         ),
 
         # Allow any googler to see all bots and tasks there.
@@ -94,10 +94,52 @@ luci.bucket(
         acl.entry(
             roles = acl.BUILDBUCKET_TRIGGERER,
             groups = [
-                "mdb/crosvm-acl-luci-admin",
+                "google/crosvm-acl-luci-admin@twosync.google.com",
             ],
         ),
     ],
+)
+
+luci.bucket(
+    name = "ci.shadow",
+    shadows = "ci",
+    constraints = luci.bucket_constraints(
+        pools = ["luci.crosvm.ci"],
+        service_accounts = ["crosvm-luci-ci-builder@crosvm-infra.iam.gserviceaccount.com"],
+    ),
+    bindings = [
+        luci.binding(
+            roles = "role/buildbucket.creator",
+            groups = "google/crosvm-acl-luci-admin@twosync.google.com",
+        ),
+        # Needed to allow led builds to create ResultDB invocations (e.g. for reporting test results).
+        luci.binding(
+            roles = "role/resultdb.invocationCreator",
+            users = ["crosvm-luci-ci-builder@crosvm-infra.iam.gserviceaccount.com"],
+        ),
+    ],
+    dynamic = True,
+)
+
+luci.bucket(
+    name = "try.shadow",
+    shadows = "try",
+    constraints = luci.bucket_constraints(
+        pools = ["luci.crosvm.try"],
+        service_accounts = ["crosvm-luci-try-builder@crosvm-infra.iam.gserviceaccount.com"],
+    ),
+    bindings = [
+        luci.binding(
+            roles = "role/buildbucket.creator",
+            groups = "google/crosvm-acl-luci-admin@twosync.google.com",
+        ),
+        # Needed to allow led builds to create ResultDB invocations (e.g. for reporting test results).
+        luci.binding(
+            roles = "role/resultdb.invocationCreator",
+            users = ["crosvm-luci-try-builder@crosvm-infra.iam.gserviceaccount.com"],
+        ),
+    ],
+    dynamic = True,
 )
 
 # The prod bucket will include builders which work on post-commit code and
@@ -148,7 +190,6 @@ luci.notifier(
     on_status_change = True,
     notify_emails = [
         "crosvm-uprev@grotations.appspotmail.com",
-        "crosvm-uprev-apac@grotations.appspotmail.com",
     ],
 )
 luci.notifier(
@@ -156,8 +197,8 @@ luci.notifier(
     on_status_change = True,
     notify_emails = [
         "crosvm-uprev@grotations.appspotmail.com",
-        "crosvm-uprev-apac@grotations.appspotmail.com",
         "keiichiw@google.com",
+        "zihanchen@google.com",
     ],
 )
 
@@ -305,22 +346,8 @@ def infra_builder(name, postsubmit, **args):
 
 verify_linux_builder("x86_64")
 verify_linux_builder("aarch64")
-verify_linux_builder("armhf")
 verify_linux_builder("mingw64")
 verify_linux_builder("riscv64")
-
-verify_builder(
-    name = "chromeos_hatch",
-    dimensions = {
-        "os": "Ubuntu",
-        "cpu": "x86-64",
-    },
-    executable = luci.recipe(
-        name = "build_chromeos_hatch",
-    ),
-    category = "linux",
-    presubmit = False,
-)
 
 # Disabled due to b/396467061
 #verify_builder(
@@ -411,6 +438,19 @@ infra_builder(
     name = "baguette_uprev",
     executable = luci.recipe(
         name = "uprev_baguette_image",
+    ),
+    properties = {
+        "push": True,
+        "bot": True,
+    },
+    schedule = "0 12 * * *",  # Check for uprevs daily
+    postsubmit = False,
+)
+
+infra_builder(
+    name = "refvm_uprev",
+    executable = luci.recipe(
+        name = "uprev_refvm_image",
     ),
     properties = {
         "push": True,

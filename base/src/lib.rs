@@ -21,6 +21,7 @@ pub mod syslog;
 pub mod test_utils;
 mod timer;
 mod tube;
+mod types;
 mod volatile_memory;
 mod wait_context;
 mod worker_thread;
@@ -70,6 +71,9 @@ pub use tube::RecvTube;
 pub use tube::Result as TubeResult;
 pub use tube::SendTube;
 pub use tube::Tube;
+pub use types::fold_into_i32;
+pub use types::NegativeI32;
+pub use types::U31;
 pub use volatile_memory::VolatileMemory;
 pub use volatile_memory::VolatileMemoryError;
 pub use volatile_memory::VolatileMemoryResult;
@@ -90,16 +94,15 @@ cfg_if::cfg_if! {
 
         // descriptor/fd related exports.
         pub use linux::{
-            clone_descriptor, safe_descriptor_from_path,
-            validate_raw_descriptor, clear_descriptor_cloexec,
-            safe_descriptor_from_cmdline_fd,
+            clear_descriptor_cloexec, clone_descriptor, open_how, openat2,
+            safe_descriptor_from_cmdline_fd, safe_descriptor_from_path, validate_raw_descriptor,
         };
 
         // Event/signal related exports.
         pub use linux::{
             block_signal, clear_signal, get_blocked_signals, new_pipe_full,
             register_rt_signal_handler, signal, unblock_signal, Killable, SIGRTMIN,
-            AcpiNotifyEvent, NetlinkGenericSocket, SignalFd, Terminal,
+            SignalFd, Terminal,
         };
 
         pub use linux::{
@@ -113,6 +116,7 @@ cfg_if::cfg_if! {
         pub use linux::logical_core_cluster_id;
         pub use linux::logical_core_frequencies_khz;
         pub use linux::logical_core_max_freq_khz;
+        pub use linux::is_cpu_online;
         pub use linux::sched_attr;
         pub use linux::sched_setattr;
         pub use linux::UnlinkUnixListener;
@@ -136,7 +140,9 @@ cfg_if::cfg_if! {
         pub use windows::ioctl::ioctl_with_ptr_sized;
         pub use windows::create_overlapped;
         pub use windows::device_io_control;
+        pub use windows::is_cpu_online;
         pub use windows::number_of_logical_cores;
+        pub use windows::number_of_online_cores;
         pub use windows::pagesize;
         pub use windows::read_overlapped_blocking;
 
@@ -165,6 +171,7 @@ cfg_if::cfg_if! {
         pub use unix::add_fd_flags;
         pub use unix::clear_fd_flags;
         pub use unix::number_of_logical_cores;
+        pub use unix::number_of_online_cores;
         pub use unix::pagesize;
         pub use unix::Pid;
     }
@@ -222,7 +229,9 @@ use serde::Serialize;
 pub enum VmEventType {
     Exit,
     Reset,
+    DeviceCrashed,
     Crash,
+    GuestPanic,
     Panic(u8),
     WatchdogReset,
 }

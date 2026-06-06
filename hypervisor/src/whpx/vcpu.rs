@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#![allow(clippy::undocumented_unsafe_blocks)] // FIXME
+
 use core::ffi::c_void;
 use std::arch::x86_64::CpuidResult;
 use std::collections::BTreeMap;
@@ -17,6 +19,7 @@ use libc::EIO;
 use libc::ENOENT;
 use libc::ENXIO;
 use snapshot::AnySnapshot;
+use sync::Mutex;
 use vm_memory::GuestAddress;
 use winapi::shared::winerror::E_UNEXPECTED;
 use windows::Win32::Foundation::WHV_E_INSUFFICIENT_BUFFER;
@@ -305,13 +308,13 @@ impl Drop for SafeVirtualProcessor {
 
 pub struct WhpxVcpu {
     index: u32,
-    safe_virtual_processor: Arc<SafeVirtualProcessor>,
+    _safe_virtual_processor: Arc<SafeVirtualProcessor>,
     vm_partition: Arc<SafePartition>,
     last_exit_context: Arc<WHV_RUN_VP_EXIT_CONTEXT>,
     // must be arc, since we cannot "dupe" an instruction emulator similar to a handle.
     instruction_emulator: Arc<SafeInstructionEmulator>,
-    tsc_frequency: Option<u64>,
-    apic_frequency: Option<u32>,
+    tsc_frequency: Mutex<u64>,
+    apic_frequency: Mutex<u32>,
 }
 
 impl WhpxVcpu {
@@ -323,22 +326,22 @@ impl WhpxVcpu {
         let instruction_emulator = SafeInstructionEmulator::new()?;
         Ok(WhpxVcpu {
             index,
-            safe_virtual_processor: Arc::new(safe_virtual_processor),
+            _safe_virtual_processor: Arc::new(safe_virtual_processor),
             vm_partition,
             last_exit_context: Arc::new(Default::default()),
             instruction_emulator: Arc::new(instruction_emulator),
-            tsc_frequency: None,
-            apic_frequency: None,
+            tsc_frequency: Mutex::new(0),
+            apic_frequency: Mutex::new(0),
         })
     }
 
-    pub fn set_frequencies(&mut self, tsc_frequency: Option<u64>, lapic_frequency: u32) {
-        self.tsc_frequency = tsc_frequency;
-        self.apic_frequency = Some(lapic_frequency);
+    pub fn set_frequencies(&self, tsc_frequency: Option<u64>, lapic_frequency: u32) {
+        *self.tsc_frequency.lock() = tsc_frequency.unwrap_or(0);
+        *self.apic_frequency.lock() = lapic_frequency;
     }
 
     /// Handle reading the MSR with id `id`. If MSR `id` is not supported, inject a GP fault.
-    fn handle_msr_read(&mut self, id: u32) -> Result<()> {
+    fn handle_msr_read(&self, id: u32) -> Result<()> {
         // Verify that we're only being called in a situation where the last exit reason was
         // ExitReasonX64MsrAccess
         if self.last_exit_context.ExitReason
@@ -348,8 +351,8 @@ impl WhpxVcpu {
         }
 
         let value = match id {
-            HV_X64_MSR_TSC_FREQUENCY => Some(self.tsc_frequency.unwrap_or(0)),
-            HV_X64_MSR_APIC_FREQUENCY => Some(self.apic_frequency.unwrap_or(0) as u64),
+            HV_X64_MSR_TSC_FREQUENCY => Some(*self.tsc_frequency.lock()),
+            HV_X64_MSR_APIC_FREQUENCY => Some(*self.apic_frequency.lock() as u64),
             _ => None,
         };
 
@@ -364,7 +367,7 @@ impl WhpxVcpu {
                 WHV_REGISTER_NAME_WHvX64RegisterRdx,
             ];
 
-            let values = vec![
+            let values = [
                 WHV_REGISTER_VALUE { Reg64: rip },
                 // RDMSR instruction puts lower 32 bits in EAX and upper 32 bits in EDX
                 WHV_REGISTER_VALUE {
@@ -382,7 +385,7 @@ impl WhpxVcpu {
                     self.index,
                     &REG_NAMES as *const WHV_REGISTER_NAME,
                     REG_NAMES.len() as u32,
-                    values.as_ptr() as *const WHV_REGISTER_VALUE,
+                    values.as_ptr(),
                 )
             })
         } else {
@@ -391,7 +394,7 @@ impl WhpxVcpu {
     }
 
     /// Handle writing the MSR with id `id`. If MSR `id` is not supported, inject a GP fault.
-    fn handle_msr_write(&mut self, id: u32, _value: u64) -> Result<()> {
+    fn handle_msr_write(&self, id: u32, _value: u64) -> Result<()> {
         // Verify that we're only being called in a situation where the last exit reason was
         // ExitReasonX64MsrAccess
         if self.last_exit_context.ExitReason
@@ -413,7 +416,7 @@ impl WhpxVcpu {
 
         const REG_NAMES: [WHV_REGISTER_NAME; 1] = [WHV_REGISTER_NAME_WHvX64RegisterRip];
 
-        let values = vec![WHV_REGISTER_VALUE { Reg64: rip }];
+        let values = [WHV_REGISTER_VALUE { Reg64: rip }];
 
         // safe because we have enough space for all the registers
         check_whpx!(unsafe {
@@ -422,7 +425,7 @@ impl WhpxVcpu {
                 self.index,
                 &REG_NAMES as *const WHV_REGISTER_NAME,
                 REG_NAMES.len() as u32,
-                values.as_ptr() as *const WHV_REGISTER_VALUE,
+                values.as_ptr(),
             )
         })
     }
@@ -485,23 +488,6 @@ impl WhpxVcpu {
 }
 
 impl Vcpu for WhpxVcpu {
-    /// Makes a shallow clone of this `Vcpu`.
-    fn try_clone(&self) -> Result<Self> {
-        Ok(WhpxVcpu {
-            index: self.index,
-            safe_virtual_processor: self.safe_virtual_processor.clone(),
-            vm_partition: self.vm_partition.clone(),
-            last_exit_context: self.last_exit_context.clone(),
-            instruction_emulator: self.instruction_emulator.clone(),
-            tsc_frequency: self.tsc_frequency,
-            apic_frequency: self.apic_frequency,
-        })
-    }
-
-    fn as_vcpu(&self) -> &dyn Vcpu {
-        self
-    }
-
     /// Returns the vcpu id.
     fn id(&self) -> usize {
         self.index.try_into().unwrap()
@@ -599,7 +585,7 @@ impl Vcpu for WhpxVcpu {
     }
 
     #[allow(non_upper_case_globals)]
-    fn run(&mut self) -> Result<VcpuExit> {
+    fn run(&self) -> Result<VcpuExit> {
         // safe because we own this whpx virtual processor index, and assume the vm partition is
         // still valid
         let exit_context_ptr = Arc::as_ptr(&self.last_exit_context);
@@ -710,7 +696,7 @@ impl Vcpu for WhpxVcpu {
             }
             // exit caused by host cancellation thorugh WHvCancelRunVirtualProcessor,
             WHV_RUN_VP_EXIT_REASON_WHvRunVpExitReasonCanceled => Ok(VcpuExit::Canceled),
-            r => panic!("unknown exit reason: {}", r),
+            r => panic!("unknown exit reason: {r}"),
         }
     }
 }
@@ -1180,7 +1166,7 @@ impl VcpuX86_64 for WhpxVcpu {
     /// This function should be called after `Vcpu::run` returns `VcpuExit::Cpuid`, and `entry`
     /// should represent the result of emulating the CPUID instruction. The `handle_cpuid` function
     /// will then set the appropriate registers on the vcpu.
-    fn handle_cpuid(&mut self, entry: &CpuIdEntry) -> Result<()> {
+    fn handle_cpuid(&self, entry: &CpuIdEntry) -> Result<()> {
         // Verify that we're only being called in a situation where the last exit reason was
         // ExitReasonX64Cpuid
         if self.last_exit_context.ExitReason != WHV_RUN_VP_EXIT_REASON_WHvRunVpExitReasonX64Cpuid {
@@ -1199,7 +1185,7 @@ impl VcpuX86_64 for WhpxVcpu {
             WHV_REGISTER_NAME_WHvX64RegisterRdx,
         ];
 
-        let values = vec![
+        let values = [
             WHV_REGISTER_VALUE { Reg64: rip },
             WHV_REGISTER_VALUE {
                 Reg64: entry.cpuid.eax as u64,
@@ -1222,7 +1208,7 @@ impl VcpuX86_64 for WhpxVcpu {
                 self.index,
                 &REG_NAMES as *const WHV_REGISTER_NAME,
                 REG_NAMES.len() as u32,
-                values.as_ptr() as *const WHV_REGISTER_VALUE,
+                values.as_ptr(),
             )
         })
     }
@@ -1250,6 +1236,8 @@ fn get_msr_name(msr_index: u32) -> Option<WHV_REGISTER_NAME> {
 // run calls are tested with the integration tests since the full vcpu needs to be setup for it.
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+
     use vm_memory::GuestAddress;
     use vm_memory::GuestMemory;
 
@@ -1260,29 +1248,8 @@ mod tests {
         let whpx = Whpx::new().expect("failed to instantiate whpx");
         let local_apic_supported = Whpx::check_whpx_feature(WhpxFeature::LocalApicEmulation)
             .expect("failed to get whpx features");
-        WhpxVm::new(
-            &whpx,
-            cpu_count,
-            mem,
-            CpuId::new(0),
-            local_apic_supported,
-            None,
-        )
-        .expect("failed to create whpx vm")
-    }
-
-    #[test]
-    fn try_clone() {
-        if !Whpx::is_enabled() {
-            return;
-        }
-        let cpu_count = 1;
-        let mem =
-            GuestMemory::new(&[(GuestAddress(0), 0x1000)]).expect("failed to create guest memory");
-        let vm = new_vm(cpu_count, mem);
-        let vcpu = vm.create_vcpu(0).expect("failed to create vcpu");
-        let vcpu: &WhpxVcpu = vcpu.downcast_ref().expect("Expected a WhpxVcpu");
-        let _vcpu_clone = vcpu.try_clone().expect("failed to clone whpx vcpu");
+        WhpxVm::new(&whpx, cpu_count, mem, CpuId::new(0), local_apic_supported)
+            .expect("failed to create whpx vm")
     }
 
     #[test]
@@ -1295,10 +1262,10 @@ mod tests {
             GuestMemory::new(&[(GuestAddress(0), 0x1000)]).expect("failed to create guest memory");
         let vm = new_vm(cpu_count, mem);
         let mut vcpu = vm.create_vcpu(0).expect("failed to create vcpu");
-        let vcpu0: &WhpxVcpu = vcpu.downcast_ref().expect("Expected a WhpxVcpu");
+        let vcpu0: &WhpxVcpu = <dyn Any>::downcast_ref(&*vcpu).expect("Expected a WhpxVcpu");
         assert_eq!(vcpu0.index, 0);
         vcpu = vm.create_vcpu(1).expect("failed to create vcpu");
-        let vcpu1: &WhpxVcpu = vcpu.downcast_ref().expect("Expected a WhpxVcpu");
+        let vcpu1: &WhpxVcpu = <dyn Any>::downcast_ref(&*vcpu).expect("Expected a WhpxVcpu");
         assert_eq!(vcpu1.index, 1);
     }
 

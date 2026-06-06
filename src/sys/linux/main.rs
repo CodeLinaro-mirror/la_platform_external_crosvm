@@ -13,10 +13,10 @@ use base::syslog;
 use base::syslog::LogArgs;
 use base::syslog::LogConfig;
 use base::warn;
-use devices::virtio::vhost::user::device::run_console_device;
-use devices::virtio::vhost::user::device::run_fs_device;
-use devices::virtio::vhost::user::device::run_vsock_device;
-use devices::virtio::vhost::user::device::run_wl_device;
+use devices::virtio::vhost_user_backend::run_console_device;
+use devices::virtio::vhost_user_backend::run_fs_device;
+use devices::virtio::vhost_user_backend::run_vsock_device;
+use devices::virtio::vhost_user_backend::run_wl_device;
 
 use crate::crosvm::sys::cmdline::Commands;
 use crate::crosvm::sys::cmdline::DeviceSubcommand;
@@ -83,7 +83,7 @@ pub(crate) fn run_command(command: Commands, _log_args: LogArgs) -> anyhow::Resu
 
 pub(crate) fn init_log(log_config: LogConfig, _cfg: &Config) -> anyhow::Result<()> {
     if let Err(e) = syslog::init_with(log_config) {
-        eprintln!("failed to initialize syslog: {}", e);
+        eprintln!("failed to initialize syslog: {e}");
         return Err(anyhow!("failed to initialize syslog: {}", e));
     }
     Ok(())

@@ -6,7 +6,6 @@ use std::cmp::max;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -39,6 +38,7 @@ use vfio_sys::*;
 use vm_control::api::VmMemoryClient;
 use vm_control::HotPlugDeviceInfo;
 use vm_control::HotPlugDeviceType;
+use vm_control::PciId;
 use vm_control::VmMemoryDestination;
 use vm_control::VmMemoryRegionId;
 use vm_control::VmMemorySource;
@@ -74,7 +74,6 @@ use crate::pci::PciBarPrefetchable;
 use crate::pci::PciBarRegionType;
 use crate::pci::PciCapabilityID;
 use crate::pci::PciClassCode;
-use crate::pci::PciId;
 use crate::pci::PciInterruptPin;
 use crate::pci::PCI_VCFG_DSM;
 use crate::pci::PCI_VCFG_NOTY;
@@ -1169,7 +1168,7 @@ impl VfioPciDevice {
             // these bars should be trapped, so that msix could be emulated.
             let mut mmaps = self.device.get_region_mmap(index);
 
-            if self.msix_cap.is_some() {
+            if self.msix_cap.is_some() && !self.device.get_region_msix_mmappable(index) {
                 mmaps = self.remove_bar_mmap_msix(index, mmaps);
             }
             if mmaps.is_empty() {
@@ -1649,6 +1648,15 @@ impl PciDevice for VfioPciDevice {
                     address.func += 1;
                 }
             }
+            if let Some(msi_cap) = &mut self.msi_cap {
+                msi_cap.config.set_pci_address(self.pci_address.unwrap());
+            }
+            if let Some(msix_cap) = &mut self.msix_cap {
+                msix_cap
+                    .lock()
+                    .config
+                    .set_pci_address(self.pci_address.unwrap());
+            }
         }
         self.pci_address.ok_or(PciDeviceError::PciAllocationFailed)
     }
@@ -1672,23 +1680,11 @@ impl PciDevice for VfioPciDevice {
     }
 
     fn preferred_irq(&self) -> PreferredIrq {
-        // Is INTx configured?
-        let pin = match self.config.read_config::<u8>(PCI_INTERRUPT_PIN) {
-            1 => PciInterruptPin::IntA,
-            2 => PciInterruptPin::IntB,
-            3 => PciInterruptPin::IntC,
-            4 => PciInterruptPin::IntD,
-            _ => return PreferredIrq::None,
-        };
-
-        // TODO: replace sysfs/irq value parsing with vfio interface
-        //       reporting host allocated interrupt number and type.
-        let path = self.sysfs_path.join("irq");
-        let gsi = fs::read_to_string(path)
-            .map(|v| v.trim().parse::<u32>().unwrap_or(0))
-            .unwrap_or(0);
-
-        PreferredIrq::Fixed { pin, gsi }
+        // Do not use a fixed IRQ for VFIO devices. The sysfs "irq" file reports a host-assigned IRQ
+        // number that is not meaningful for the guest and can exceed the u8 range required by the
+        // MP table. Let the VMM allocate a guest IRQ instead; VFIO handles host/guest
+        // interrupt mapping regardless of the guest IRQ number chosen.
+        PreferredIrq::Any
     }
 
     fn assign_irq(&mut self, irq_evt: IrqLevelEvent, pin: PciInterruptPin, irq_num: u32) {

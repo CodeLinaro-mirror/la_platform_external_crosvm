@@ -125,7 +125,7 @@ pub struct Fs {
     use_dax: bool,
     pci_bar: Option<Alloc>,
     tube: Option<Tube>,
-    workers: Vec<WorkerThread<Result<()>>>,
+    workers: Vec<WorkerThread<()>>,
 }
 
 impl Fs {
@@ -242,11 +242,8 @@ impl VirtioDevice for Fs {
                 .expect("failed to send allocation message");
             slot = match socket.recv() {
                 Ok(VmResponse::RegisterMemory { slot }) => slot,
-                Ok(VmResponse::Err(e)) => panic!("failed to allocate shared memory region: {}", e),
-                r => panic!(
-                    "unexpected response to allocate shared memory region: {:?}",
-                    r
-                ),
+                Ok(VmResponse::Err(e)) => panic!("failed to allocate shared memory region: {e}"),
+                r => panic!("unexpected response to allocate shared memory region: {r:?}"),
             };
         }
 
@@ -260,7 +257,9 @@ impl VirtioDevice for Fs {
 
                 WorkerThread::start(format!("v_fs:{}:{}", self.tag, idx), move |kill_evt| {
                     let mut worker = Worker::new(queue, server, socket, slot);
-                    worker.run(kill_evt)
+                    if let Err(e) = worker.run(kill_evt) {
+                        error!("virtio-fs worker failed: {e:#}");
+                    }
                 })
             })
             .collect();

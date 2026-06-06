@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -28,23 +29,23 @@ use devices::virtio;
 #[cfg(feature = "gpu")]
 use devices::virtio::gpu::EventDevice;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::gpu::sys::windows::product::GpuBackendConfig as GpuBackendConfigProduct;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::product::GpuBackendConfig as GpuBackendConfigProduct;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::gpu::sys::windows::product::GpuVmmConfig as GpuVmmConfigProduct;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::product::GpuVmmConfig as GpuVmmConfigProduct;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::gpu::sys::windows::product::WindowProcedureThreadVmmConfig as WindowProcedureThreadVmmConfigProduct;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::product::WindowProcedureThreadVmmConfig as WindowProcedureThreadVmmConfigProduct;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::gpu::sys::windows::GpuVmmConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::GpuVmmConfig;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::gpu::sys::windows::InputEventVmmConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::InputEventVmmConfig;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::gpu::sys::windows::WindowProcedureThreadVmmConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::WindowProcedureThreadVmmConfig;
 #[cfg(feature = "audio")]
-use devices::virtio::vhost::user::snd::sys::windows::product::SndBackendConfig as SndBackendConfigProduct;
+use devices::virtio::vhost_user_backend::snd::sys::windows::product::SndBackendConfig as SndBackendConfigProduct;
 #[cfg(feature = "audio")]
-use devices::virtio::vhost::user::snd::sys::windows::product::SndVmmConfig as SndVmmConfigProduct;
+use devices::virtio::vhost_user_backend::snd::sys::windows::product::SndVmmConfig as SndVmmConfigProduct;
 #[cfg(feature = "audio")]
-use devices::virtio::vhost::user::snd::sys::windows::SndVmmConfig;
+use devices::virtio::vhost_user_backend::snd::sys::windows::SndVmmConfig;
 #[cfg(feature = "gpu")]
 use devices::virtio::DisplayBackend;
 #[cfg(feature = "gpu")]
@@ -91,19 +92,13 @@ pub(super) enum TaggedControlTube {
 
 impl ReadNotifier for TaggedControlTube {
     fn get_read_notifier(&self) -> &dyn AsRawDescriptor {
-        panic!(
-            "get_read_notifier called on generic tagged control: {:?}",
-            self
-        )
+        panic!("get_read_notifier called on generic tagged control: {self:?}")
     }
 }
 
 impl CloseNotifier for TaggedControlTube {
     fn get_close_notifier(&self) -> &dyn AsRawDescriptor {
-        panic!(
-            "get_read_notifier called on generic tagged control: {:?}",
-            self
-        )
+        panic!("get_read_notifier called on generic tagged control: {self:?}")
     }
 }
 
@@ -117,10 +112,7 @@ pub(super) enum Token {
 }
 
 pub(super) fn handle_hungup_event(token: &Token) {
-    panic!(
-        "Unable to handle hungup on a shared token in product specific handler: {:?}",
-        token
-    )
+    panic!("Unable to handle hungup on a shared token in product specific handler: {token:?}")
 }
 
 pub(super) fn setup_common_metric_invariants(cfg: &Config) {}
@@ -187,29 +179,26 @@ pub(super) fn push_triggers<'a>(
     }
 }
 
-pub(super) fn handle_received_token<'a, V: VmArch + 'static, Vcpu: VcpuArch + 'static, F>(
+pub(super) fn handle_received_token<'a, F>(
     token: &Token,
     _anti_tamper_main_thread_tube: &Option<ProtoTube>,
     #[cfg(feature = "balloon")] _balloon_tube: Option<&mut BalloonTube>,
     _control_tubes: &BTreeMap<usize, SharedTaggedControlTube>,
-    _guest_os: &mut RunnableLinuxVm<V, Vcpu>,
+    _guest_os: &mut RunnableLinuxVm,
     _ipc_main_loop_tube: Option<&Tube>,
     _memory_size_mb: u64,
     _proto_main_loop_tube: Option<&ProtoTube>,
     #[cfg(feature = "pvclock")] _pvclock_host_tube: &Option<Tube>,
     _run_mode_arc: &VcpuRunMode,
     _service_vm_state: &mut ServiceVmState,
-    _vcpu_boxes: &Mutex<Vec<Box<dyn VcpuArch>>>,
+    _vcpu_boxes: &Mutex<Vec<Arc<dyn VcpuArch>>>,
     _virtio_snd_host_mute_tube: &mut [Tube],
     _execute_vm_request: F,
 ) -> Option<VmRunMode>
 where
-    F: FnMut(VmRequest, &'a mut RunnableLinuxVm<V, Vcpu>) -> (VmResponse, Option<VmRunMode>),
+    F: FnMut(VmRequest, &'a mut RunnableLinuxVm) -> (VmResponse, Option<VmRunMode>),
 {
-    panic!(
-        "Received an unrecognized shared token to product specific handler: {:?}",
-        token
-    )
+    panic!("Received an unrecognized shared token to product specific handler: {token:?}")
 }
 
 pub(super) fn spawn_anti_tamper_thread(wait_ctx: &WaitContext<Token>) -> Option<ProtoTube> {

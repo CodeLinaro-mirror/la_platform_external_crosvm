@@ -14,6 +14,7 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 use std::ptr::addr_of_mut;
+use std::result;
 use std::slice;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -37,7 +38,6 @@ use data_model::vec_with_array_field;
 use hypervisor::DeviceKind;
 use hypervisor::Vm;
 use rand::seq::index::sample;
-use rand::thread_rng;
 use remain::sorted;
 use resources::address_allocator::AddressAllocator;
 use resources::AddressRange;
@@ -103,11 +103,11 @@ pub enum VfioError {
     UnknownDeviceType(u32),
     #[error("failed to call vfio device's ACPI _DSM: {0}")]
     VfioAcpiDsm(Error),
-    #[error("failed to disable vfio deviece's acpi notification: {0}")]
+    #[error("failed to disable vfio device's acpi notification: {0}")]
     VfioAcpiNotificationDisable(Error),
-    #[error("failed to enable vfio deviece's acpi notification: {0}")]
+    #[error("failed to enable vfio device's acpi notification: {0}")]
     VfioAcpiNotificationEnable(Error),
-    #[error("failed to test vfio deviece's acpi notification: {0}")]
+    #[error("failed to test vfio device's acpi notification: {0}")]
     VfioAcpiNotificationTest(Error),
     #[error(
         "vfio API version doesn't match with VFIO_API_VERSION defined in vfio_sys/src/vfio.rs"
@@ -119,18 +119,22 @@ pub enum VfioError {
     VfioDeviceGetRegionInfo(Error),
     #[error("container doesn't support IOMMU driver type {0:?}")]
     VfioIommuSupport(IommuType),
-    #[error("failed to disable vfio deviece's irq: {0}")]
+    #[error("failed to disable vfio device's irq: {0}")]
     VfioIrqDisable(Error),
-    #[error("failed to enable vfio deviece's irq: {0}")]
+    #[error("failed to enable vfio device's irq: {0}")]
     VfioIrqEnable(Error),
-    #[error("failed to mask vfio deviece's irq: {0}")]
+    #[error("failed to mask vfio device's irq: {0}")]
     VfioIrqMask(Error),
-    #[error("failed to unmask vfio deviece's irq: {0}")]
+    #[error("failed to unmask vfio device's irq: {0}")]
     VfioIrqUnmask(Error),
-    #[error("failed to enter vfio deviece's low power state: {0}")]
+    #[error("failed to enter vfio device's low power state: {0}")]
     VfioPmLowPowerEnter(Error),
-    #[error("failed to exit vfio deviece's low power state: {0}")]
+    #[error("failed to exit vfio device's low power state: {0}")]
     VfioPmLowPowerExit(Error),
+    #[error("failed to probe support for VFIO low power state entry: {0}")]
+    VfioProbePmLowPowerEntry(Error),
+    #[error("failed to probe support for VFIO low power state exit: {0}")]
+    VfioProbePmLowPowerExit(Error),
 }
 
 type Result<T> = std::result::Result<T, VfioError>;
@@ -141,7 +145,7 @@ fn get_error() -> Error {
 
 static KVM_VFIO_FILE: OnceLock<Option<SafeDescriptor>> = OnceLock::new();
 
-fn create_kvm_vfio_file(vm: &impl Vm) -> Option<&'static SafeDescriptor> {
+fn create_kvm_vfio_file(vm: &dyn Vm) -> Option<&'static SafeDescriptor> {
     KVM_VFIO_FILE
         .get_or_init(|| vm.create_device(DeviceKind::Vfio).ok())
         .as_ref()
@@ -171,7 +175,7 @@ pub struct KvmVfioPviommu {
 }
 
 impl KvmVfioPviommu {
-    pub fn new(vm: &impl Vm) -> Result<Self> {
+    pub fn new(vm: &dyn Vm) -> Result<Self> {
         cfg_if! {
             if #[cfg(all(target_os = "android", target_arch = "aarch64"))] {
                 let file = Self::ioctl_kvm_dev_vfio_pviommu_attach(vm)?;
@@ -203,7 +207,7 @@ impl KvmVfioPviommu {
         fd.try_into().unwrap()
     }
 
-    pub fn get_sid_count<T: AsRawDescriptor>(vm: &impl Vm, device: &T) -> Result<u32> {
+    pub fn get_sid_count<T: AsRawDescriptor>(vm: &dyn Vm, device: &T) -> Result<u32> {
         cfg_if! {
             if #[cfg(all(target_os = "android", target_arch = "aarch64"))] {
                 let info = Self::ioctl_kvm_dev_vfio_pviommu_get_info(vm, device)?;
@@ -218,7 +222,7 @@ impl KvmVfioPviommu {
     }
 
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-    fn ioctl_kvm_dev_vfio_pviommu_attach(vm: &impl Vm) -> Result<File> {
+    fn ioctl_kvm_dev_vfio_pviommu_attach(vm: &dyn Vm) -> Result<File> {
         let kvm_vfio_file = create_kvm_vfio_file(vm).ok_or(VfioError::CreateVfioKvmDevice)?;
 
         let vfio_dev_attr = kvm_sys::kvm_device_attr {
@@ -270,7 +274,7 @@ impl KvmVfioPviommu {
 
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
     fn ioctl_kvm_dev_vfio_pviommu_get_info<T: AsRawDescriptor>(
-        vm: &impl Vm,
+        vm: &dyn Vm,
         device: &T,
     ) -> Result<kvm_sys::kvm_vfio_iommu_info> {
         let kvm_vfio_file = create_kvm_vfio_file(vm).ok_or(VfioError::CreateVfioKvmDevice)?;
@@ -617,7 +621,7 @@ impl VfioContainer {
     fn get_group_with_vm(
         &mut self,
         id: u32,
-        vm: &impl Vm,
+        vm: &dyn Vm,
         iommu_dev: IommuDevType,
     ) -> Result<Arc<Mutex<VfioGroup>>> {
         if let Some(group) = self.groups.get(&id) {
@@ -732,7 +736,7 @@ struct VfioGroup {
 
 impl VfioGroup {
     fn new(container: &VfioContainer, id: u32) -> Result<Self> {
-        let group_path = format!("/dev/vfio/{}", id);
+        let group_path = format!("/dev/vfio/{id}");
         let group_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -984,6 +988,9 @@ pub struct VfioRegion {
     mmaps: Vec<vfio_region_sparse_mmap_area>,
     // type and subtype for cap type
     cap_info: Option<(u32, u32)>,
+    // if true, then the caller can safely mmap the MSIX region
+    // if false, the caller should remove the MSIX part of the region before mmapping
+    msix_region_mmappable: bool,
 }
 
 /// Vfio device for exposing regions which could be read/write to kernel vfio device.
@@ -1009,7 +1016,7 @@ impl VfioDevice {
     /// sysfspath specify the vfio device path in sys file system.
     pub fn new_passthrough<P: AsRef<Path>>(
         sysfspath: &P,
-        vm: &impl Vm,
+        vm: &dyn Vm,
         container: Arc<Mutex<VfioContainer>>,
         iommu_dev: IommuDevType,
         dt_symbol: Option<String>,
@@ -1041,7 +1048,7 @@ impl VfioDevice {
 
             let vsids_len = KvmVfioPviommu::get_sid_count(vm, &dev)?.try_into().unwrap();
             let max_vsid = u32::MAX.try_into().unwrap();
-            let random_vsids = sample(&mut thread_rng(), max_vsid, vsids_len).into_iter();
+            let random_vsids = sample(&mut rand::rng(), max_vsid, vsids_len).into_iter();
             let vsids = Vec::from_iter(random_vsids.map(|v| u32::try_from(v).unwrap()));
             for (i, vsid) in vsids.iter().enumerate() {
                 pviommu.attach(&dev, i.try_into().unwrap(), *vsid)?;
@@ -1158,19 +1165,22 @@ impl VfioDevice {
         }
     }
 
+    /// Probes support for VFIO LOW_POWER features.
+    pub fn supports_pm_low_power(&self) -> bool {
+        if self.probe_pm_low_power_entry().is_err() {
+            false
+        } else if self.probe_pm_low_power_exit().is_err() {
+            warn!("VFIO supports LOW_POWER_ENTRY but not LOW_POWER_EXIT: ignoring feature");
+            false
+        } else {
+            true
+        }
+    }
+
     /// enter the device's low power state
     pub fn pm_low_power_enter(&self) -> Result<()> {
-        let mut device_feature = vec_with_array_field::<vfio_device_feature, u8>(0);
-        device_feature[0].argsz = mem::size_of::<vfio_device_feature>() as u32;
-        device_feature[0].flags = VFIO_DEVICE_FEATURE_SET | VFIO_DEVICE_FEATURE_LOW_POWER_ENTRY;
-        // SAFETY:
-        // Safe as we are the owner of self and power_management which are valid value
-        let ret = unsafe { ioctl_with_ref(&self.dev, VFIO_DEVICE_FEATURE, &device_feature[0]) };
-        if ret < 0 {
-            Err(VfioError::VfioPmLowPowerEnter(get_error()))
-        } else {
-            Ok(())
-        }
+        self.device_feature(VFIO_DEVICE_FEATURE_SET | VFIO_DEVICE_FEATURE_LOW_POWER_ENTRY)
+            .map_err(VfioError::VfioPmLowPowerEnter)
     }
 
     /// enter the device's low power state with wakeup notification
@@ -1207,14 +1217,29 @@ impl VfioDevice {
 
     /// exit the device's low power state
     pub fn pm_low_power_exit(&self) -> Result<()> {
+        self.device_feature(VFIO_DEVICE_FEATURE_SET | VFIO_DEVICE_FEATURE_LOW_POWER_EXIT)
+            .map_err(VfioError::VfioPmLowPowerExit)
+    }
+
+    fn probe_pm_low_power_entry(&self) -> Result<()> {
+        self.device_feature(VFIO_DEVICE_FEATURE_PROBE | VFIO_DEVICE_FEATURE_LOW_POWER_ENTRY)
+            .map_err(VfioError::VfioProbePmLowPowerEntry)
+    }
+
+    fn probe_pm_low_power_exit(&self) -> Result<()> {
+        self.device_feature(VFIO_DEVICE_FEATURE_PROBE | VFIO_DEVICE_FEATURE_LOW_POWER_EXIT)
+            .map_err(VfioError::VfioProbePmLowPowerExit)
+    }
+
+    fn device_feature(&self, flags: u32) -> result::Result<(), Error> {
         let mut device_feature = vec_with_array_field::<vfio_device_feature, u8>(0);
         device_feature[0].argsz = mem::size_of::<vfio_device_feature>() as u32;
-        device_feature[0].flags = VFIO_DEVICE_FEATURE_SET | VFIO_DEVICE_FEATURE_LOW_POWER_EXIT;
+        device_feature[0].flags = flags;
         // SAFETY:
-        // Safe as we are the owner of self and power_management which are valid value
+        // Safe as we are the owner of self and device_feature which are valid value
         let ret = unsafe { ioctl_with_ref(&self.dev, VFIO_DEVICE_FEATURE, &device_feature[0]) };
         if ret < 0 {
-            Err(VfioError::VfioPmLowPowerExit(get_error()))
+            Err(get_error())
         } else {
             Ok(())
         }
@@ -1553,6 +1578,7 @@ impl VfioDevice {
 
             let mut mmaps: Vec<vfio_region_sparse_mmap_area> = Vec::new();
             let mut cap_info: Option<(u32, u32)> = None;
+            let mut msix_region_mmappable = false;
             if reg_info.argsz > argsz {
                 let cap_len: usize = (reg_info.argsz - argsz) as usize;
                 let mut region_with_cap =
@@ -1576,6 +1602,14 @@ impl VfioDevice {
                 if ret < 0 {
                     return Err(VfioError::VfioDeviceGetRegionInfo(get_error()));
                 }
+
+                // Some drivers (e.g. for NVIDIA vGPUs) do not fully populate the
+                // `vfio_region_info` structure in response to the
+                // `VFIO_DEVICE_GET_REGION_INFO` call if the passed size is not enough
+                // to hold the entirety of the data.
+                // This ensures we use complete data when we construct the `VfioRegion`
+                // instance.
+                reg_info = region_with_cap[0].region_info;
 
                 if region_with_cap[0].region_info.flags & VFIO_REGION_INFO_FLAG_CAPS == 0 {
                     continue;
@@ -1629,6 +1663,12 @@ impl VfioDevice {
                         for area in areas.iter() {
                             mmaps.push(*area);
                         }
+
+                        // Sparse regions means the driver can decide which parts of the BAR are
+                        // safe to mmap. If that overlaps with the MSIX
+                        // data, that's the decision of the driver.
+                        // This is required for some devices (e.g. NVIDIA vGPUs).
+                        msix_region_mmappable = true;
                     } else if cap_header.id as u32 == VFIO_REGION_INFO_CAP_TYPE {
                         if offset + type_cap_sz > region_info_sz {
                             break;
@@ -1646,6 +1686,7 @@ impl VfioDevice {
                             offset: 0,
                             size: region_with_cap[0].region_info.size,
                         });
+                        msix_region_mmappable = true;
                     }
 
                     offset = cap_header.next;
@@ -1663,6 +1704,7 @@ impl VfioDevice {
                 offset: reg_info.offset,
                 mmaps,
                 cap_info,
+                msix_region_mmappable,
             };
             regions.push(region);
         }
@@ -1727,6 +1769,18 @@ impl VfioDevice {
         }
     }
 
+    /// get if the MSIX data with a region is safe to mmap, or if it should be removed
+    /// before mmapping
+    pub fn get_region_msix_mmappable(&self, index: usize) -> bool {
+        match self.regions.get(index) {
+            Some(v) => v.msix_region_mmappable,
+            None => {
+                warn!("get_region_msix_mmappable with invalid index: {}", index);
+                false
+            }
+        }
+    }
+
     /// find the specified cap type in device regions
     /// Input:
     ///      type_:  cap type
@@ -1765,23 +1819,19 @@ impl VfioDevice {
         let stub: &VfioRegion = self
             .regions
             .get(index)
-            .unwrap_or_else(|| panic!("tried to read VFIO with an invalid index: {}", index));
+            .unwrap_or_else(|| panic!("tried to read VFIO with an invalid index: {index}"));
 
         let size = buf.len() as u64;
         if size > stub.size || addr + size > stub.size {
             panic!(
-                "tried to read VFIO region with invalid arguments: index={}, addr=0x{:x}, size=0x{:x}",
-                index, addr, size
+                "tried to read VFIO region with invalid arguments: index={index}, addr=0x{addr:x}, size=0x{size:x}"
             );
         }
 
         self.dev
             .read_exact_at(buf, stub.offset + addr)
             .unwrap_or_else(|e| {
-                panic!(
-                    "failed to read region: index={}, addr=0x{:x}, error={}",
-                    index, addr, e
-                )
+                panic!("failed to read region: index={index}, addr=0x{addr:x}, error={e}")
             });
     }
 
@@ -1806,7 +1856,7 @@ impl VfioDevice {
         let stub: &VfioRegion = self
             .regions
             .get(index)
-            .unwrap_or_else(|| panic!("tried to write VFIO with an invalid index: {}", index));
+            .unwrap_or_else(|| panic!("tried to write VFIO with an invalid index: {index}"));
 
         let size = buf.len() as u64;
         if size > stub.size
@@ -1814,18 +1864,14 @@ impl VfioDevice {
             || (stub.flags & VFIO_REGION_INFO_FLAG_WRITE) == 0
         {
             panic!(
-                "tried to write VFIO region with invalid arguments: index={}, addr=0x{:x}, size=0x{:x}",
-                index, addr, size
+                "tried to write VFIO region with invalid arguments: index={index}, addr=0x{addr:x}, size=0x{size:x}"
             );
         }
 
         self.dev
             .write_all_at(buf, stub.offset + addr)
             .unwrap_or_else(|e| {
-                panic!(
-                    "failed to write region: index={}, addr=0x{:x}, error={}",
-                    index, addr, e
-                )
+                panic!("failed to write region: index={index}, addr=0x{addr:x}, error={e}")
             });
     }
 

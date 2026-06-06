@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use std::any::Any;
 use std::convert::TryFrom;
 use std::sync::Arc;
 
@@ -36,6 +37,7 @@ use hypervisor::PicSelect;
 use hypervisor::PicState;
 use hypervisor::PitState;
 use hypervisor::Vcpu;
+use hypervisor::VcpuArch;
 use hypervisor::VcpuX86_64;
 use hypervisor::Vm;
 use resources::SystemAllocator;
@@ -70,8 +72,8 @@ const WHPX_LOCAL_APIC_EMULATION_APIC_FREQUENCY: u32 = 100_000_000;
 
 /// The WhpxSplitIrqChip supports
 pub struct WhpxSplitIrqChip {
-    vm: WhpxVm,
-    routes: Arc<Mutex<Routes>>,
+    vm: Arc<WhpxVm>,
+    routes: Mutex<Routes>,
     pit: Arc<Mutex<Pit>>,
     pic: Arc<Mutex<Pic>>,
     ioapic: Arc<Mutex<Ioapic>>,
@@ -85,14 +87,14 @@ pub struct WhpxSplitIrqChip {
     /// This lock may be locked by itself to access the `DelayedIoApicIrqEvents`. If accessed in
     /// conjunction with the `irq_events` field, that lock should be taken first to prevent
     /// deadlocks stemming from lock-ordering issues.
-    delayed_ioapic_irq_events: Arc<Mutex<DelayedIoApicIrqEvents>>,
+    delayed_ioapic_irq_events: Mutex<DelayedIoApicIrqEvents>,
     /// Array of Events that devices will use to assert ioapic pins.
-    irq_events: Arc<Mutex<Vec<Option<IrqEvent>>>>,
+    irq_events: Mutex<Vec<Option<IrqEvent>>>,
 }
 
 impl WhpxSplitIrqChip {
     /// Construct a new WhpxSplitIrqChip.
-    pub fn new(vm: WhpxVm, irq_tube: Tube, ioapic_pins: Option<usize>) -> Result<Self> {
+    pub fn new(vm: Arc<WhpxVm>, irq_tube: Tube, ioapic_pins: Option<usize>) -> Result<Self> {
         let pit_evt = IrqEdgeEvent::new()?;
         let pit = Pit::new(pit_evt.try_clone()?, Arc::new(Mutex::new(Clock::new()))).map_err(
             |e| match e {
@@ -112,13 +114,13 @@ impl WhpxSplitIrqChip {
 
         let mut chip = WhpxSplitIrqChip {
             vm,
-            routes: Arc::new(Mutex::new(Routes::new())),
+            routes: Mutex::new(Routes::new()),
             pit: Arc::new(Mutex::new(pit)),
             pic: Arc::new(Mutex::new(Pic::new())),
             ioapic: Arc::new(Mutex::new(ioapic)),
             ioapic_pins,
-            delayed_ioapic_irq_events: Arc::new(Mutex::new(DelayedIoApicIrqEvents::new()?)),
-            irq_events: Arc::new(Mutex::new(Vec::new())),
+            delayed_ioapic_irq_events: Mutex::new(DelayedIoApicIrqEvents::new()?),
+            irq_events: Mutex::new(Vec::new()),
         };
 
         // This is equivalent to setting this in the blank Routes object above because
@@ -180,7 +182,7 @@ impl WhpxSplitIrqChip {
 
 impl WhpxSplitIrqChip {
     fn register_irq_event(
-        &mut self,
+        &self,
         irq: u32,
         irq_event: &Event,
         resample_event: Option<&Event>,
@@ -203,7 +205,7 @@ impl WhpxSplitIrqChip {
         Ok(Some(index))
     }
 
-    fn unregister_irq_event(&mut self, irq: u32, irq_event: &Event) -> Result<()> {
+    fn unregister_irq_event(&self, irq: u32, irq_event: &Event) -> Result<()> {
         let mut irq_events = self.irq_events.lock();
         for (index, evt) in irq_events.iter().enumerate() {
             if let Some(evt) = evt {
@@ -219,14 +221,14 @@ impl WhpxSplitIrqChip {
 
 /// This IrqChip only works with Whpx so we only implement it for WhpxVcpu.
 impl IrqChip for WhpxSplitIrqChip {
-    fn add_vcpu(&mut self, _vcpu_id: usize, _vcpu: &dyn Vcpu) -> Result<()> {
+    fn add_vcpu(&self, _vcpu_id: usize, _vcpu: Arc<dyn VcpuArch>) -> Result<()> {
         // The WHPX API acts entirely on the VM partition, so we don't need to keep references to
         // the vcpus.
         Ok(())
     }
 
     fn register_edge_irq_event(
-        &mut self,
+        &self,
         irq: u32,
         irq_event: &IrqEdgeEvent,
         source: IrqEventSource,
@@ -234,12 +236,12 @@ impl IrqChip for WhpxSplitIrqChip {
         self.register_irq_event(irq, irq_event.get_trigger(), None, source)
     }
 
-    fn unregister_edge_irq_event(&mut self, irq: u32, irq_event: &IrqEdgeEvent) -> Result<()> {
+    fn unregister_edge_irq_event(&self, irq: u32, irq_event: &IrqEdgeEvent) -> Result<()> {
         self.unregister_irq_event(irq, irq_event.get_trigger())
     }
 
     fn register_level_irq_event(
-        &mut self,
+        &self,
         irq: u32,
         irq_event: &IrqLevelEvent,
         source: IrqEventSource,
@@ -252,15 +254,15 @@ impl IrqChip for WhpxSplitIrqChip {
         )
     }
 
-    fn unregister_level_irq_event(&mut self, irq: u32, irq_event: &IrqLevelEvent) -> Result<()> {
+    fn unregister_level_irq_event(&self, irq: u32, irq_event: &IrqLevelEvent) -> Result<()> {
         self.unregister_irq_event(irq, irq_event.get_trigger())
     }
 
-    fn route_irq(&mut self, route: IrqRoute) -> Result<()> {
+    fn route_irq(&self, route: IrqRoute) -> Result<()> {
         self.routes.lock().add(route)
     }
 
-    fn set_irq_routes(&mut self, routes: &[IrqRoute]) -> Result<()> {
+    fn set_irq_routes(&self, routes: &[IrqRoute]) -> Result<()> {
         self.routes.lock().replace_all(routes)
     }
 
@@ -274,7 +276,7 @@ impl IrqChip for WhpxSplitIrqChip {
         Ok(tokens)
     }
 
-    fn service_irq(&mut self, irq: u32, level: bool) -> Result<()> {
+    fn service_irq(&self, irq: u32, level: bool) -> Result<()> {
         for route in self.routes.lock()[irq as usize].iter() {
             match *route {
                 IrqSource::Irqchip {
@@ -314,7 +316,7 @@ impl IrqChip for WhpxSplitIrqChip {
     /// delayed_ioapic_irq_events (though we still read from the Event that triggered the irq
     /// event).  If it's an MSI route, we call send_msi to decode the MSI and send the interrupt
     /// to WHPX.
-    fn service_irq_event(&mut self, event_index: IrqEventIndex) -> Result<()> {
+    fn service_irq_event(&self, event_index: IrqEventIndex) -> Result<()> {
         let irq_events = self.irq_events.lock();
         let evt = if let Some(evt) = &irq_events[event_index] {
             evt
@@ -377,9 +379,8 @@ impl IrqChip for WhpxSplitIrqChip {
 
     /// Injects any pending interrupts for `vcpu`.
     /// For WhpxSplitIrqChip this injects any PIC interrupts on vcpu_id 0.
-    fn inject_interrupts(&self, vcpu: &dyn Vcpu) -> Result<()> {
-        let vcpu: &WhpxVcpu = vcpu
-            .downcast_ref()
+    fn inject_interrupts(&self, vcpu: &dyn VcpuArch) -> Result<()> {
+        let vcpu: &WhpxVcpu = <dyn Any>::downcast_ref(vcpu)
             .expect("WhpxSplitIrqChip::add_vcpu called with non-WhpxVcpu");
         let vcpu_id = vcpu.id();
         if !self.interrupt_requested(vcpu_id) || !vcpu.ready_for_interrupt() {
@@ -407,7 +408,7 @@ impl IrqChip for WhpxSplitIrqChip {
     /// `VcpuRunState::Interrupted` if the wait was interrupted.
     /// For WhpxSplitIrqChip this is a no-op and always returns Runnable because Whpx handles VCPU
     /// blocking.
-    fn wait_until_runnable(&self, _vcpu: &dyn Vcpu) -> Result<VcpuRunState> {
+    fn wait_until_runnable(&self, _vcpu: &dyn VcpuArch) -> Result<VcpuRunState> {
         Ok(VcpuRunState::Runnable)
     }
 
@@ -421,30 +422,14 @@ impl IrqChip for WhpxSplitIrqChip {
         Err(Error::new(libc::ENXIO))
     }
 
-    fn set_mp_state(&mut self, _vcpu_id: usize, _state: &MPState) -> Result<()> {
+    fn set_mp_state(&self, _vcpu_id: usize, _state: &MPState) -> Result<()> {
         // WHPX does not seem to have an API for this, but luckily this API isn't used anywhere
         // except the plugin.
         Err(Error::new(libc::ENXIO))
     }
 
-    fn try_clone(&self) -> Result<Self>
-    where
-        Self: Sized,
-    {
-        Ok(WhpxSplitIrqChip {
-            vm: self.vm.try_clone()?,
-            routes: self.routes.clone(),
-            pit: self.pit.clone(),
-            pic: self.pic.clone(),
-            ioapic: self.ioapic.clone(),
-            ioapic_pins: self.ioapic_pins,
-            delayed_ioapic_irq_events: self.delayed_ioapic_irq_events.clone(),
-            irq_events: self.irq_events.clone(),
-        })
-    }
-
     fn finalize_devices(
-        &mut self,
+        self: Arc<Self>,
         resources: &mut SystemAllocator,
         io_bus: &Bus,
         mmio_bus: &Bus,
@@ -502,7 +487,7 @@ impl IrqChip for WhpxSplitIrqChip {
         Ok(())
     }
 
-    fn process_delayed_irq_events(&mut self) -> Result<()> {
+    fn process_delayed_irq_events(&self) -> Result<()> {
         let irq_events = self.irq_events.lock();
         let mut delayed_events = self.delayed_ioapic_irq_events.lock();
         delayed_events.events.retain(|&event_index| {
@@ -554,25 +539,13 @@ struct WhpxSplitIrqChipSnapshot {
 }
 
 impl IrqChipX86_64 for WhpxSplitIrqChip {
-    fn try_box_clone(&self) -> Result<Box<dyn IrqChipX86_64>> {
-        Ok(Box::new(self.try_clone()?))
-    }
-
-    fn as_irq_chip(&self) -> &dyn IrqChip {
-        self
-    }
-
-    fn as_irq_chip_mut(&mut self) -> &mut dyn IrqChip {
-        self
-    }
-
     /// Get the current state of the PIC
     fn get_pic_state(&self, select: PicSelect) -> Result<PicState> {
         Ok(self.pic.lock().get_pic_state(select))
     }
 
     /// Set the current state of the PIC
-    fn set_pic_state(&mut self, select: PicSelect, state: &PicState) -> Result<()> {
+    fn set_pic_state(&self, select: PicSelect, state: &PicState) -> Result<()> {
         self.pic.lock().set_pic_state(select, state);
         Ok(())
     }
@@ -583,7 +556,7 @@ impl IrqChipX86_64 for WhpxSplitIrqChip {
     }
 
     /// Set the current state of the IOAPIC
-    fn set_ioapic_state(&mut self, state: &IoapicState) -> Result<()> {
+    fn set_ioapic_state(&self, state: &IoapicState) -> Result<()> {
         self.ioapic.lock().set_ioapic_state(state);
         Ok(())
     }
@@ -594,7 +567,7 @@ impl IrqChipX86_64 for WhpxSplitIrqChip {
     }
 
     /// Set the current state of the specified VCPU's local APIC
-    fn set_lapic_state(&mut self, vcpu_id: usize, state: &LapicState) -> Result<()> {
+    fn set_lapic_state(&self, vcpu_id: usize, state: &LapicState) -> Result<()> {
         self.vm.set_vcpu_lapic_state(vcpu_id, state)
     }
 
@@ -608,7 +581,7 @@ impl IrqChipX86_64 for WhpxSplitIrqChip {
     }
 
     /// Sets the state of the PIT.
-    fn set_pit(&mut self, state: &PitState) -> Result<()> {
+    fn set_pit(&self, state: &PitState) -> Result<()> {
         self.pit.lock().set_pit_state(state);
         Ok(())
     }
@@ -626,7 +599,7 @@ impl IrqChipX86_64 for WhpxSplitIrqChip {
         .context("failed to snapshot WhpxSplitIrqChip")
     }
 
-    fn restore_chip_specific(&mut self, data: AnySnapshot) -> anyhow::Result<()> {
+    fn restore_chip_specific(&self, data: AnySnapshot) -> anyhow::Result<()> {
         let mut deser: WhpxSplitIrqChipSnapshot =
             AnySnapshot::from_any(data).context("failed to deserialize WhpxSplitIrqChip")?;
         self.set_irq_routes(deser.routes.as_slice())?;

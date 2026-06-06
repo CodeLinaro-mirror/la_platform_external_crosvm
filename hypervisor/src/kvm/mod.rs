@@ -2,19 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 mod aarch64;
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-pub use aarch64::*;
-
-mod cap;
-pub use cap::KvmCap;
-
 #[cfg(target_arch = "riscv64")]
 mod riscv64;
-
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
+
+mod cap;
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -27,7 +22,10 @@ use std::os::raw::c_void;
 use std::os::unix::prelude::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
+#[cfg(target_arch = "aarch64")]
+pub use aarch64::*;
 use base::errno_result;
 use base::error;
 use base::ioctl;
@@ -47,7 +45,8 @@ use base::Protection;
 use base::RawDescriptor;
 use base::Result;
 use base::SafeDescriptor;
-use data_model::vec_with_array_field;
+pub use cap::KvmCap;
+use cfg_if::cfg_if;
 use kvm_sys::*;
 use libc::open64;
 use libc::EFAULT;
@@ -56,6 +55,8 @@ use libc::EIO;
 use libc::ENOENT;
 use libc::ENOSPC;
 use libc::ENOSYS;
+#[cfg(not(target_arch = "aarch64"))]
+use libc::ENOTSUP;
 use libc::EOVERFLOW;
 use libc::O_CLOEXEC;
 use libc::O_RDWR;
@@ -66,12 +67,14 @@ use vm_memory::GuestAddress;
 use vm_memory::GuestMemory;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::*;
+use zerocopy::FromZeros;
 
 use crate::BalloonEvent;
 use crate::ClockState;
 use crate::Config;
 use crate::Datamatch;
 use crate::DeviceKind;
+use crate::HypercallAbi;
 use crate::Hypervisor;
 use crate::HypervisorCap;
 use crate::HypervisorKind;
@@ -256,11 +259,14 @@ impl Hypervisor for Kvm {
 }
 
 /// Storage for constant KVM driver caps
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct KvmVmCaps {
     kvmclock_ctrl: bool,
     user_noncoherent_dma: bool,
     user_memory_region2: bool,
+    // This capability can't be detected until after the irqchip is configured, so we lazy
+    // initialize it when the first MSI is configured.
+    msi_devid: Arc<OnceLock<bool>>,
 }
 
 /// A wrapper around creating and using a KVM VM.
@@ -268,10 +274,11 @@ pub struct KvmVm {
     kvm: Kvm,
     vm: SafeDescriptor,
     guest_mem: GuestMemory,
-    mem_regions: Arc<Mutex<BTreeMap<MemSlot, Box<dyn MappedRegion>>>>,
+    mem_regions: Mutex<BTreeMap<MemSlot, Box<dyn MappedRegion>>>,
     /// A min heap of MemSlot numbers that were used and then removed and can now be re-used
-    mem_slot_gaps: Arc<Mutex<BinaryHeap<Reverse<MemSlot>>>>,
+    mem_slot_gaps: Mutex<BinaryHeap<Reverse<MemSlot>>>,
     caps: KvmVmCaps,
+    force_disable_readonly_mem: bool,
 }
 
 impl KvmVm {
@@ -297,9 +304,10 @@ impl KvmVm {
             kvm: kvm.try_clone()?,
             vm: vm_descriptor,
             guest_mem,
-            mem_regions: Arc::new(Mutex::new(BTreeMap::new())),
-            mem_slot_gaps: Arc::new(Mutex::new(BinaryHeap::new())),
+            mem_regions: Default::default(),
+            mem_slot_gaps: Default::default(),
             caps: Default::default(),
+            force_disable_readonly_mem: cfg.force_disable_readonly_mem,
         };
         vm.caps.kvmclock_ctrl = vm.check_raw_capability(KvmCap::KvmclockCtrl);
         vm.caps.user_noncoherent_dma = vm.check_raw_capability(KvmCap::MemNoncoherentDma);
@@ -350,7 +358,9 @@ impl KvmVm {
             .map_err(|_| Error::new(ENOSPC))?;
 
         Ok(KvmVcpu {
+            #[cfg(target_arch = "x86_64")]
             kvm: self.kvm.try_clone()?,
+            #[cfg(not(target_arch = "riscv64"))]
             vm: self.vm.try_clone()?,
             vcpu,
             id,
@@ -447,20 +457,22 @@ impl KvmVm {
     /// `set_gsi_routing`.
     pub fn set_gsi_routing(&self, routes: &[IrqRoute]) -> Result<()> {
         let mut irq_routing =
-            vec_with_array_field::<kvm_irq_routing, kvm_irq_routing_entry>(routes.len());
-        irq_routing[0].nr = routes.len() as u32;
+            kvm_irq_routing::<[kvm_irq_routing_entry]>::new_box_zeroed_with_elems(routes.len())
+                .unwrap();
+        irq_routing.nr = routes.len() as u32;
 
-        // SAFETY:
-        // Safe because we ensured there is enough space in irq_routing to hold the number of
-        // route entries.
-        let irq_routes = unsafe { irq_routing[0].entries.as_mut_slice(routes.len()) };
-        for (route, irq_route) in routes.iter().zip(irq_routes.iter_mut()) {
-            *irq_route = kvm_irq_routing_entry::from(route);
+        let cap_msi_devid = *self
+            .caps
+            .msi_devid
+            .get_or_init(|| self.check_raw_capability(KvmCap::MsiDevid));
+
+        for (route, irq_route) in routes.iter().zip(irq_routing.entries.iter_mut()) {
+            *irq_route = to_kvm_irq_routing_entry(route, cap_msi_devid);
         }
 
         // TODO(b/315998194): Add safety comment
         #[allow(clippy::undocumented_unsafe_blocks)]
-        let ret = unsafe { ioctl_with_ref(self, KVM_SET_GSI_ROUTING, &irq_routing[0]) };
+        let ret = unsafe { ioctl_with_ref(self, KVM_SET_GSI_ROUTING, &*irq_routing) };
         if ret == 0 {
             Ok(())
         } else {
@@ -470,7 +482,7 @@ impl KvmVm {
 
     fn ioeventfd(
         &self,
-        evt: &Event,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
         deassign: bool,
@@ -576,38 +588,21 @@ impl KvmVm {
         }
     }
 
-    fn handle_inflate(&mut self, guest_address: GuestAddress, size: u64) -> Result<()> {
-        match if self.guest_mem.use_dontneed_locked() {
-            // TODO - b/413829005: upstream punch_hole_range as a new cmdline option.
-            self.guest_mem.punch_hole_range(guest_address, size)
-            // self.guest_mem.dontneed_locked_range(guest_address, size)
-        } else {
-            self.guest_mem.remove_range(guest_address, size)
-        } {
+    fn handle_inflate(&self, guest_address: GuestAddress, size: u64) -> Result<()> {
+        match self.guest_mem.remove_range(guest_address, size) {
             Ok(_) => Ok(()),
             Err(vm_memory::Error::MemoryAccess(_, MmapError::SystemCallFailed(e))) => Err(e),
             Err(_) => Err(Error::new(EIO)),
         }
     }
 
-    fn handle_deflate(&mut self, _guest_address: GuestAddress, _size: u64) -> Result<()> {
+    fn handle_deflate(&self, _guest_address: GuestAddress, _size: u64) -> Result<()> {
         // No-op, when the guest attempts to access the pages again, Linux/KVM will provide them.
         Ok(())
     }
 }
 
 impl Vm for KvmVm {
-    fn try_clone(&self) -> Result<Self> {
-        Ok(KvmVm {
-            kvm: self.kvm.try_clone()?,
-            vm: self.vm.try_clone()?,
-            guest_mem: self.guest_mem.clone(),
-            mem_regions: self.mem_regions.clone(),
-            mem_slot_gaps: self.mem_slot_gaps.clone(),
-            caps: self.caps,
-        })
-    }
-
     fn try_clone_descriptor(&self) -> Result<SafeDescriptor> {
         self.vm.try_clone()
     }
@@ -621,7 +616,7 @@ impl Vm for KvmVm {
             return val;
         }
         match c {
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            #[cfg(target_arch = "aarch64")]
             VmCap::ArmPmuV3 => self.check_raw_capability(KvmCap::ArmPmuV3),
             VmCap::DirtyLog => true,
             VmCap::PvClock => false,
@@ -629,12 +624,14 @@ impl Vm for KvmVm {
             VmCap::EarlyInitCpuid => false,
             #[cfg(target_arch = "x86_64")]
             VmCap::BusLockDetect => self.check_raw_capability(KvmCap::BusLockDetect),
-            VmCap::ReadOnlyMemoryRegion => self.check_raw_capability(KvmCap::ReadonlyMem),
+            VmCap::ReadOnlyMemoryRegion => {
+                !self.force_disable_readonly_mem && self.check_raw_capability(KvmCap::ReadonlyMem)
+            }
             VmCap::MemNoncoherentDma => {
                 cfg!(feature = "noncoherent-dma")
                     && self.check_raw_capability(KvmCap::MemNoncoherentDma)
             }
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            #[cfg(target_arch = "aarch64")]
             VmCap::Sve => self.check_raw_capability(KvmCap::Sve),
         }
     }
@@ -665,7 +662,7 @@ impl Vm for KvmVm {
     }
 
     fn add_memory_region(
-        &mut self,
+        &self,
         guest_addr: GuestAddress,
         mem: Box<dyn MappedRegion>,
         read_only: bool,
@@ -716,7 +713,21 @@ impl Vm for KvmVm {
         Ok(slot)
     }
 
-    fn msync_memory_region(&mut self, slot: MemSlot, offset: usize, size: usize) -> Result<()> {
+    fn enable_hypercalls(&self, nr: u64, count: usize) -> Result<()> {
+        cfg_if! {
+            if #[cfg(target_arch = "aarch64")] {
+                let base = u32::try_from(nr).unwrap();
+                let nr_functions = u32::try_from(count).unwrap();
+                self.enable_smccc_forwarding(base, nr_functions)
+            } else {
+                let _ = nr;
+                let _ = count;
+                Err(Error::new(ENOTSUP))
+            }
+        }
+    }
+
+    fn msync_memory_region(&self, slot: MemSlot, offset: usize, size: usize) -> Result<()> {
         let mut regions = self.mem_regions.lock();
         let mem = regions.get_mut(&slot).ok_or_else(|| Error::new(ENOENT))?;
 
@@ -729,7 +740,7 @@ impl Vm for KvmVm {
     }
 
     fn madvise_pageout_memory_region(
-        &mut self,
+        &self,
         slot: MemSlot,
         offset: usize,
         size: usize,
@@ -747,7 +758,7 @@ impl Vm for KvmVm {
     }
 
     fn madvise_remove_memory_region(
-        &mut self,
+        &self,
         slot: MemSlot,
         offset: usize,
         size: usize,
@@ -764,7 +775,7 @@ impl Vm for KvmVm {
             })
     }
 
-    fn remove_memory_region(&mut self, slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
+    fn remove_memory_region(&self, slot: MemSlot) -> Result<Box<dyn MappedRegion>> {
         let mut regions = self.mem_regions.lock();
         if !regions.contains_key(&slot) {
             return Err(Error::new(ENOENT));
@@ -800,7 +811,7 @@ impl Vm for KvmVm {
                 },
 
                 // ARM and risc-v have additional DeviceKinds, so it needs the catch-all pattern
-                #[cfg(any(target_arch = "arm", target_arch = "aarch64", target_arch = "riscv64"))]
+                #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
                 _ => return Err(Error::new(libc::ENXIO)),
             }
         };
@@ -845,8 +856,8 @@ impl Vm for KvmVm {
     }
 
     fn register_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()> {
@@ -854,8 +865,8 @@ impl Vm for KvmVm {
     }
 
     fn unregister_ioevent(
-        &mut self,
-        evt: &Event,
+        &self,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()> {
@@ -876,7 +887,7 @@ impl Vm for KvmVm {
     }
 
     fn add_fd_mapping(
-        &mut self,
+        &self,
         slot: u32,
         offset: usize,
         size: usize,
@@ -894,7 +905,7 @@ impl Vm for KvmVm {
         }
     }
 
-    fn remove_mapping(&mut self, slot: u32, offset: usize, size: usize) -> Result<()> {
+    fn remove_mapping(&self, slot: u32, offset: usize, size: usize) -> Result<()> {
         let mut regions = self.mem_regions.lock();
         let region = regions.get_mut(&slot).ok_or_else(|| Error::new(EINVAL))?;
 
@@ -905,7 +916,7 @@ impl Vm for KvmVm {
         }
     }
 
-    fn handle_balloon_event(&mut self, event: BalloonEvent) -> Result<()> {
+    fn handle_balloon_event(&self, event: BalloonEvent) -> Result<()> {
         match event {
             BalloonEvent::Inflate(m) => self.handle_inflate(m.guest_address, m.size),
             BalloonEvent::Deflate(m) => self.handle_deflate(m.guest_address, m.size),
@@ -937,7 +948,9 @@ impl VcpuSignalHandleInner for KvmVcpuSignalHandle {
 
 /// A wrapper around using a KVM Vcpu.
 pub struct KvmVcpu {
+    #[cfg(target_arch = "x86_64")]
     kvm: Kvm,
+    #[cfg(not(target_arch = "riscv64"))]
     vm: SafeDescriptor,
     vcpu: File,
     id: usize,
@@ -946,24 +959,6 @@ pub struct KvmVcpu {
 }
 
 impl Vcpu for KvmVcpu {
-    fn try_clone(&self) -> Result<Self> {
-        let vm = self.vm.try_clone()?;
-        let vcpu = self.vcpu.try_clone()?;
-
-        Ok(KvmVcpu {
-            kvm: self.kvm.try_clone()?,
-            vm,
-            vcpu,
-            cap_kvmclock_ctrl: self.cap_kvmclock_ctrl,
-            id: self.id,
-            run_mmap: self.run_mmap.clone(),
-        })
-    }
-
-    fn as_vcpu(&self) -> &dyn Vcpu {
-        self
-    }
-
     fn id(&self) -> usize {
         self.id
     }
@@ -1026,7 +1021,7 @@ impl Vcpu for KvmVcpu {
     #[allow(clippy::cast_ptr_alignment)]
     // The pointer is page aligned so casting to a different type is well defined, hence the clippy
     // allow attribute.
-    fn run(&mut self) -> Result<VcpuExit> {
+    fn run(&self) -> Result<VcpuExit> {
         // SAFETY:
         // Safe because we know that our file is a VCPU fd and we verify the return result.
         let ret = unsafe { ioctl(self, KVM_RUN) };
@@ -1090,7 +1085,7 @@ impl Vcpu for KvmVcpu {
                     }
                 }
             }
-            r => panic!("unknown kvm exit reason: {}", r),
+            r => panic!("unknown kvm exit reason: {r}"),
         }
     }
 
@@ -1168,6 +1163,21 @@ impl Vcpu for KvmVcpu {
 
         Ok(())
     }
+
+    fn handle_hypercall(
+        &self,
+        handle_fn: &mut dyn FnMut(&mut HypercallAbi) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        cfg_if! {
+            if #[cfg(target_arch = "aarch64")] {
+                // Assume that all handled HVC/SMC calls follow the SMCCC.
+                self.handle_smccc_call(handle_fn)
+            } else {
+                let _ = handle_fn;
+                unimplemented!("KvmVcpu::handle_hypercall() not supported");
+            }
+        }
+    }
 }
 
 impl KvmVcpu {
@@ -1237,33 +1247,56 @@ impl TryFrom<HypervisorCap> for KvmCap {
     }
 }
 
-impl From<&IrqRoute> for kvm_irq_routing_entry {
-    fn from(item: &IrqRoute) -> Self {
-        match &item.source {
-            IrqSource::Irqchip { chip, pin } => kvm_irq_routing_entry {
-                gsi: item.gsi,
-                type_: KVM_IRQ_ROUTING_IRQCHIP,
-                u: kvm_irq_routing_entry__bindgen_ty_1 {
-                    irqchip: kvm_irq_routing_irqchip {
-                        irqchip: chip_to_kvm_chip(*chip),
-                        pin: *pin,
-                    },
+fn to_kvm_irq_routing_entry(item: &IrqRoute, cap_msi_devid: bool) -> kvm_irq_routing_entry {
+    match &item.source {
+        IrqSource::Irqchip { chip, pin } => kvm_irq_routing_entry {
+            gsi: item.gsi,
+            type_: KVM_IRQ_ROUTING_IRQCHIP,
+            u: kvm_irq_routing_entry__bindgen_ty_1 {
+                irqchip: kvm_irq_routing_irqchip {
+                    irqchip: chip_to_kvm_chip(*chip),
+                    pin: *pin,
                 },
-                ..Default::default()
             },
-            IrqSource::Msi { address, data } => kvm_irq_routing_entry {
+            ..Default::default()
+        },
+        IrqSource::Msi {
+            address,
+            data,
+            #[cfg(target_arch = "aarch64")]
+            pci_address,
+        } => {
+            // Even though we always pass the device ID along to this point, KVM docs say: "If this
+            // capability is not available, userspace should never set the KVM_MSI_VALID_DEVID flag
+            // as the ioctl might fail"
+            let devid = if cap_msi_devid {
+                #[cfg(not(target_arch = "aarch64"))]
+                panic!("unexpected KVM_CAP_MSI_DEVID");
+                #[cfg(target_arch = "aarch64")]
+                Some(pci_address.to_u32())
+            } else {
+                None
+            };
+            kvm_irq_routing_entry {
                 gsi: item.gsi,
                 type_: KVM_IRQ_ROUTING_MSI,
+                flags: if devid.is_some() {
+                    KVM_MSI_VALID_DEVID
+                } else {
+                    0
+                },
                 u: kvm_irq_routing_entry__bindgen_ty_1 {
                     msi: kvm_irq_routing_msi {
                         address_lo: *address as u32,
                         address_hi: (*address >> 32) as u32,
                         data: *data,
-                        ..Default::default()
+                        __bindgen_anon_1: kvm_irq_routing_msi__bindgen_ty_1 {
+                            devid: devid.unwrap_or_default(),
+                        },
                     },
                 },
                 ..Default::default()
-            },
+            }
         }
     }
 }

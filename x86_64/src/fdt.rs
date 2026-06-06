@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#[cfg(any(target_os = "android", target_os = "linux"))]
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -39,15 +38,12 @@ fn create_config_node(fdt: &mut Fdt, kernel_region: AddressRange) -> cros_fdt::R
     Ok(())
 }
 
-fn create_chosen_node(
-    fdt: &mut Fdt,
-    initrd: Option<(GuestAddress, usize)>,
-) -> cros_fdt::Result<()> {
+fn create_chosen_node(fdt: &mut Fdt, initrd: Option<(GuestAddress, u32)>) -> cros_fdt::Result<()> {
     let chosen_node = fdt.root_mut().subnode_mut("chosen")?;
 
     if let Some((initrd_addr, initrd_size)) = initrd {
-        let initrd_start = initrd_addr.offset() as u32;
-        let initrd_end = initrd_start + initrd_size as u32;
+        let initrd_start: u64 = initrd_addr.offset();
+        let initrd_end: u64 = initrd_start + initrd_size as u64;
         chosen_node.set_prop("linux,initrd-start", initrd_start)?;
         chosen_node.set_prop("linux,initrd-end", initrd_end)?;
     }
@@ -67,7 +63,7 @@ pub fn create_fdt(
     dump_device_tree_blob: Option<PathBuf>,
     device_tree_overlays: Vec<DtbOverlay>,
     kernel_region: AddressRange,
-    initrd: Option<(GuestAddress, usize)>,
+    initrd: Option<(GuestAddress, u32)>,
 ) -> Result<Vec<u8>, Error> {
     let mut fdt = Fdt::new(&[]);
     let reserved_memory_regions = reserved_memory_regions_from_guest_mem(guest_mem);
@@ -87,14 +83,7 @@ pub fn create_fdt(
     create_reserved_memory_node(&mut fdt, &reserved_memory_regions)?;
 
     // Done writing base FDT, now apply DT overlays
-    apply_device_tree_overlays(
-        &mut fdt,
-        device_tree_overlays,
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        vec![],
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        &BTreeMap::new(),
-    )?;
+    apply_device_tree_overlays(&mut fdt, &device_tree_overlays, &[], &BTreeMap::new())?;
 
     let fdt_final = fdt.finish()?;
 

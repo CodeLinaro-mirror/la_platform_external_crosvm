@@ -140,6 +140,8 @@ enum ExecuteError {
     SendingResponse(TubeError),
     #[error("couldn't reset the timer: {0}")]
     TimerReset(base::Error),
+    #[error("too many segments: {0} > {0}")]
+    TooManySegments(usize, usize),
     #[error("unsupported ({0})")]
     Unsupported(u32),
     #[error("io error writing {length} bytes from sector {sector}: {desc_error}")]
@@ -164,13 +166,14 @@ impl ExecuteError {
             ExecuteError::DiscardWriteZeroes { .. } => VIRTIO_BLK_S_IOERR,
             ExecuteError::Flush(_) => VIRTIO_BLK_S_IOERR,
             ExecuteError::MissingStatus => VIRTIO_BLK_S_IOERR,
-            ExecuteError::OutOfRange { .. } => VIRTIO_BLK_S_IOERR,
+            ExecuteError::OutOfRange => VIRTIO_BLK_S_IOERR,
             ExecuteError::Read(_) => VIRTIO_BLK_S_IOERR,
             ExecuteError::ReadIo { .. } => VIRTIO_BLK_S_IOERR,
             ExecuteError::ReadOnly { .. } => VIRTIO_BLK_S_IOERR,
             ExecuteError::ReceivingCommand(_) => VIRTIO_BLK_S_IOERR,
             ExecuteError::SendingResponse(_) => VIRTIO_BLK_S_IOERR,
             ExecuteError::TimerReset(_) => VIRTIO_BLK_S_IOERR,
+            ExecuteError::TooManySegments(_, _) => VIRTIO_BLK_S_IOERR,
             ExecuteError::WriteIo { .. } => VIRTIO_BLK_S_IOERR,
             ExecuteError::WriteStatus(_) => VIRTIO_BLK_S_IOERR,
             ExecuteError::Unsupported(_) => VIRTIO_BLK_S_UNSUPP,
@@ -179,9 +182,6 @@ impl ExecuteError {
 
     fn log_level(&self) -> LogLevel {
         match self {
-            // Since there is no feature bit for the guest to detect support for
-            // VIRTIO_BLK_T_GET_ID, the driver has to try executing the request to see if it works.
-            ExecuteError::Unsupported(VIRTIO_BLK_T_GET_ID) => LogLevel::Debug,
             // Log disk I/O errors at debug level to avoid flooding the logs.
             ExecuteError::ReadIo { .. }
             | ExecuteError::WriteIo { .. }
@@ -217,7 +217,7 @@ struct DiskState {
     disk_image: Box<dyn AsyncDisk>,
     read_only: bool,
     sparse: bool,
-    id: Option<BlockId>,
+    id: BlockId,
     /// A DiskState is owned by each worker's executor and cannot be shared by workers, thus
     /// `worker_shared_state` holds the state shared by workers in Arc.
     worker_shared_state: Arc<AsyncRwLock<WorkerSharedState>>,
@@ -612,7 +612,7 @@ pub struct BlockAsync {
     sparse: bool,
     seg_max: u32,
     block_size: u32,
-    id: Option<BlockId>,
+    id: BlockId,
     control_tube: Option<Tube>,
     queue_sizes: Vec<u16>,
     pub(super) executor_kind: ExecutorKind,
@@ -650,7 +650,7 @@ impl BlockAsync {
         let sparse = disk_option.sparse;
         let block_size = disk_option.block_size;
         let packed_queue = disk_option.packed_queue;
-        let id = disk_option.id;
+        let id = disk_option.id.unwrap_or_default();
         let mut worker_per_queue = disk_option.multiple_workers;
         // Automatically disable multiple workers if the disk image can't be cloned.
         if worker_per_queue && disk_image.try_clone().is_err() {
@@ -852,6 +852,17 @@ impl BlockAsync {
                     return Ok(());
                 }
 
+                let seg_count =
+                    reader.available_bytes() / size_of::<virtio_blk_discard_write_zeroes>();
+                let seg_max = if req_type == VIRTIO_BLK_T_DISCARD {
+                    MAX_DISCARD_SEG as usize
+                } else {
+                    MAX_WRITE_ZEROES_SEG as usize
+                };
+                if seg_count > seg_max {
+                    return Err(ExecuteError::TooManySegments(seg_count, seg_max));
+                }
+
                 while reader.available_bytes() >= size_of::<virtio_blk_discard_write_zeroes>() {
                     let seg: virtio_blk_discard_write_zeroes =
                         reader.read_obj().map_err(ExecuteError::Read)?;
@@ -917,11 +928,9 @@ impl BlockAsync {
                 }
             }
             VIRTIO_BLK_T_GET_ID => {
-                if let Some(id) = disk_state.id {
-                    writer.write_all(&id).map_err(ExecuteError::CopyId)?;
-                } else {
-                    return Err(ExecuteError::Unsupported(req_type));
-                }
+                writer
+                    .write_all(&disk_state.id)
+                    .map_err(ExecuteError::CopyId)?;
             }
             t => return Err(ExecuteError::Unsupported(t)),
         };
@@ -988,7 +997,7 @@ impl BlockAsync {
 
             let async_image = match disk_image.to_async_disk(&ex) {
                 Ok(d) => d,
-                Err(e) => panic!("Failed to create async disk {:#}", e),
+                Err(e) => panic!("Failed to create async disk {e:#}"),
             };
 
             let disk_state = Rc::new(AsyncRwLock::new(DiskState {
@@ -1165,7 +1174,7 @@ impl VirtioDevice for BlockAsync {
 
     fn bootorder_fw_cfg(&self, pci_slot: u8) -> Option<(Vec<u8>, usize)> {
         self.boot_index
-            .map(|s| (format!("scsi@{}/disk@0,0", pci_slot).as_bytes().to_vec(), s))
+            .map(|s| (format!("scsi@{pci_slot}/disk@0,0").as_bytes().to_vec(), s))
     }
 }
 
@@ -1376,7 +1385,7 @@ mod tests {
             disk_image: Box::new(af),
             read_only: false,
             sparse: true,
-            id: None,
+            id: Default::default(),
             worker_shared_state: Arc::new(AsyncRwLock::new(WorkerSharedState {
                 disk_size: Arc::new(AtomicU64::new(disk_size)),
             })),
@@ -1444,7 +1453,7 @@ mod tests {
             disk_image: Box::new(af),
             read_only: false,
             sparse: true,
-            id: None,
+            id: Default::default(),
             worker_shared_state: Arc::new(AsyncRwLock::new(WorkerSharedState {
                 disk_size: Arc::new(AtomicU64::new(disk_size)),
             })),
@@ -1514,7 +1523,7 @@ mod tests {
             disk_image: Box::new(af),
             read_only: false,
             sparse: true,
-            id: Some(*id),
+            id: *id,
             worker_shared_state: Arc::new(AsyncRwLock::new(WorkerSharedState {
                 disk_size: Arc::new(AtomicU64::new(disk_size)),
             })),
@@ -1653,7 +1662,7 @@ mod tests {
             b.worker_threads.len(),
             if enables_multiple_workers { 2 } else { 1 }
         );
-        assert_eq!(b.id, Some(*b"Block serial number\0"));
+        assert_eq!(b.id, *b"Block serial number\0");
 
         // re-activate should succeed
         let interrupt = Interrupt::new_for_test();

@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
 
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 use aarch64::AArch64 as Arch;
 use acpi_tables::sdt::SDT;
 use anyhow::anyhow;
@@ -97,21 +97,21 @@ use devices::virtio::snd::common_backend::VirtioSnd;
 #[cfg(feature = "audio")]
 use devices::virtio::snd::parameters::Parameters as SndParameters;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::device::gpu::sys::windows::GpuVmmConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::product::GpuBackendConfig as GpuBackendConfigProduct;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::device::gpu::sys::windows::InputEventSplitConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::run_gpu_device_worker;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::device::gpu::sys::windows::InputEventVmmConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::GpuVmmConfig;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::gpu::sys::windows::product::GpuBackendConfig as GpuBackendConfigProduct;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::InputEventSplitConfig;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::gpu::sys::windows::run_gpu_device_worker;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::InputEventVmmConfig;
 #[cfg(feature = "audio")]
-use devices::virtio::vhost::user::snd::sys::windows::product::SndBackendConfig as SndBackendConfigProduct;
+use devices::virtio::vhost_user_backend::snd::sys::windows::product::SndBackendConfig as SndBackendConfigProduct;
 #[cfg(feature = "audio")]
-use devices::virtio::vhost::user::snd::sys::windows::run_snd_device_worker;
+use devices::virtio::vhost_user_backend::snd::sys::windows::run_snd_device_worker;
 #[cfg(feature = "audio")]
-use devices::virtio::vhost::user::snd::sys::windows::SndSplitConfig;
+use devices::virtio::vhost_user_backend::snd::sys::windows::SndSplitConfig;
 #[cfg(feature = "balloon")]
 use devices::virtio::BalloonFeatures;
 use devices::virtio::Console;
@@ -121,7 +121,7 @@ use devices::BusDeviceObj;
 use devices::BusResumeDevice;
 #[cfg(feature = "gvm")]
 use devices::GvmIrqChip;
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 use devices::IrqChip;
 use devices::UserspaceIrqChip;
 use devices::VcpuRunState;
@@ -290,12 +290,14 @@ type DeviceResult<T = VirtioDeviceStub> = Result<T>;
 
 fn create_vhost_user_block_device(
     cfg: &Config,
-    connection: Connection<FrontendReq>,
+    connection: Connection,
+    vm_evt_wrtube: SendTube,
 ) -> DeviceResult {
     let dev = virtio::VhostUserFrontend::new(
         virtio::DeviceType::Block,
         virtio::base_features(cfg.protection_type),
         connection,
+        vm_evt_wrtube,
         None,
         None,
     )
@@ -331,12 +333,14 @@ fn create_block_device(cfg: &Config, disk: &DiskOption, disk_device_tube: Tube) 
 #[cfg(feature = "gpu")]
 fn create_vhost_user_gpu_device(
     base_features: u64,
-    connection: Connection<FrontendReq>,
+    connection: Connection,
+    vm_evt_wrtube: SendTube,
 ) -> DeviceResult {
     let dev = virtio::VhostUserFrontend::new(
         virtio::DeviceType::Gpu,
         base_features,
         connection,
+        vm_evt_wrtube,
         None,
         None,
     )
@@ -354,12 +358,14 @@ fn create_vhost_user_gpu_device(
 #[cfg(feature = "audio")]
 fn create_vhost_user_snd_device(
     base_features: u64,
-    connection: Connection<FrontendReq>,
+    connection: Connection,
+    vm_evt_wrtube: SendTube,
 ) -> DeviceResult {
     let dev = virtio::VhostUserFrontend::new(
         virtio::DeviceType::Sound,
         base_features,
         connection,
+        vm_evt_wrtube,
         None,
         None,
     )
@@ -409,14 +415,24 @@ fn create_mouse_device(cfg: &Config, event_pipe: StreamChannel, idx: u32) -> Dev
 }
 
 #[cfg(feature = "slirp")]
-fn create_vhost_user_net_device(cfg: &Config, connection: Connection<FrontendReq>) -> DeviceResult {
+fn create_vhost_user_net_device(
+    cfg: &Config,
+    connection: Connection,
+    vm_evt_wrtube: SendTube,
+) -> DeviceResult {
     let features = virtio::base_features(cfg.protection_type);
-    let dev =
-        virtio::VhostUserFrontend::new(virtio::DeviceType::Net, features, connection, None, None)
-            .exit_context(
-            Exit::VhostUserNetDeviceNew,
-            "failed to set up vhost-user net device",
-        )?;
+    let dev = virtio::VhostUserFrontend::new(
+        virtio::DeviceType::Net,
+        features,
+        connection,
+        vm_evt_wrtube,
+        None,
+        None,
+    )
+    .exit_context(
+        Exit::VhostUserNetDeviceNew,
+        "failed to set up vhost-user net device",
+    )?;
 
     Ok(VirtioDeviceStub {
         dev: Box::new(dev),
@@ -424,7 +440,7 @@ fn create_vhost_user_net_device(cfg: &Config, connection: Connection<FrontendReq
     })
 }
 
-fn create_rng_device(cfg: &Config) -> DeviceResult {
+fn create_virtio_rng_device(cfg: &Config) -> DeviceResult {
     let dev = virtio::Rng::new(virtio::base_features(cfg.protection_type))
         .exit_context(Exit::RngDeviceNew, "failed to set up rng")?;
 
@@ -526,8 +542,12 @@ fn create_virtio_devices(
         info!("Starting up vhost user block backends...");
         for _disk in &cfg.disks {
             let disk_device_tube = cfg.block_vhost_user_tube.remove(0);
-            let connection = Connection::<FrontendReq>::from(disk_device_tube);
-            devs.push(create_vhost_user_block_device(cfg, connection)?);
+            let connection = Connection::from(disk_device_tube);
+            devs.push(create_vhost_user_block_device(
+                cfg,
+                connection,
+                vm_evt_wrtube.try_clone()?,
+            )?);
         }
     }
 
@@ -548,6 +568,7 @@ fn create_virtio_devices(
                 cfg,
                 &mut snd_split_cfg,
                 control_tubes,
+                vm_evt_wrtube.try_clone()?,
             )?);
             if let Some(vmm_config) = snd_split_cfg.vmm_config {
                 let initial_audio_session_state = InitialAudioSessionState {
@@ -564,12 +585,16 @@ fn create_virtio_devices(
         product::push_pvclock_device(cfg, &mut devs, tsc_frequency, tube);
     }
 
-    devs.push(create_rng_device(cfg)?);
+    devs.push(create_virtio_rng_device(cfg)?);
 
     #[cfg(feature = "slirp")]
     if let Some(net_vhost_user_tube) = cfg.net_vhost_user_tube.take() {
-        let connection = Connection::<FrontendReq>::from(net_vhost_user_tube);
-        devs.push(create_vhost_user_net_device(cfg, connection)?);
+        let connection = Connection::from(net_vhost_user_tube);
+        devs.push(create_vhost_user_net_device(
+            cfg,
+            connection,
+            vm_evt_wrtube.try_clone()?,
+        )?);
     }
 
     #[cfg(feature = "balloon")]
@@ -631,6 +656,7 @@ fn create_virtio_devices(
             event_devices,
             &mut wndproc_thread,
             control_tubes,
+            vm_evt_wrtube.try_clone()?,
         )?);
     }
 
@@ -719,6 +745,7 @@ fn create_virtio_gpu_device(
     event_devices: Option<Vec<EventDevice>>,
     wndproc_thread: &mut Option<WindowProcedureThread>,
     #[allow(clippy::ptr_arg)] control_tubes: &mut Vec<TaggedControlTube>,
+    vm_evt_wrtube: SendTube,
 ) -> DeviceResult<VirtioDeviceStub> {
     let resource_bridges = Vec::<Tube>::new();
 
@@ -743,10 +770,14 @@ fn create_virtio_gpu_device(
         .main_vhost_user_tube
         .take()
         .expect("GPU VMM vhost-user tube should be set");
-    let connection = Connection::<FrontendReq>::from(gpu_device_tube);
+    let connection = Connection::from(gpu_device_tube);
 
-    create_vhost_user_gpu_device(virtio::base_features(cfg.protection_type), connection)
-        .context("create vhost-user GPU device")
+    create_vhost_user_gpu_device(
+        virtio::base_features(cfg.protection_type),
+        connection,
+        vm_evt_wrtube,
+    )
+    .context("create vhost-user GPU device")
 }
 
 #[cfg(feature = "audio")]
@@ -754,6 +785,7 @@ fn create_virtio_snd_device(
     cfg: &mut Config,
     snd_split_config: &mut SndSplitConfig,
     #[allow(clippy::ptr_arg)] control_tubes: &mut Vec<TaggedControlTube>,
+    vm_evt_wrtube: SendTube,
 ) -> DeviceResult<VirtioDeviceStub> {
     let snd_vmm_config = snd_split_config
         .vmm_config
@@ -771,10 +803,14 @@ fn create_virtio_snd_device(
         .main_vhost_user_tube
         .take()
         .expect("Snd VMM vhost-user tube should be set");
-    let connection = Connection::<FrontendReq>::from(snd_device_tube);
+    let connection = Connection::from(snd_device_tube);
 
-    create_vhost_user_snd_device(virtio::base_features(cfg.protection_type), connection)
-        .context("create vhost-user SND device")
+    create_vhost_user_snd_device(
+        virtio::base_features(cfg.protection_type),
+        connection,
+        vm_evt_wrtube,
+    )
+    .context("create vhost-user SND device")
 }
 
 fn create_devices(
@@ -859,7 +895,7 @@ fn create_devices(
 #[derive(Debug)]
 struct PvClockError(String);
 
-fn handle_readable_event<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
+fn handle_readable_event(
     event: &TriggeredEvent<Token>,
     vm_control_ids_to_remove: &mut Vec<usize>,
     next_control_id: &mut usize,
@@ -869,14 +905,14 @@ fn handle_readable_event<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     #[cfg(feature = "gpu")] gpu_control_tube: Option<&Tube>,
     vm_evt_rdtube: &RecvTube,
     control_tubes: &mut BTreeMap<usize, TaggedControlTube>,
-    guest_os: &mut RunnableLinuxVm<V, Vcpu>,
+    guest_os: &mut RunnableLinuxVm,
     sys_allocator_mutex: &Arc<Mutex<SystemAllocator>>,
     virtio_snd_host_mute_tubes: &mut [Tube],
     proto_main_loop_tube: Option<&ProtoTube>,
     anti_tamper_main_thread_tube: &Option<ProtoTube>,
     #[cfg(feature = "balloon")] mut balloon_tube: Option<&mut BalloonTube>,
     memory_size_mb: u64,
-    vcpu_boxes: &Mutex<Vec<Box<dyn VcpuArch>>>,
+    vcpu_boxes: &Mutex<Vec<Arc<dyn VcpuArch>>>,
     #[cfg(feature = "pvclock")] pvclock_host_tube: &Option<Tube>,
     run_mode_arc: &VcpuRunMode,
     region_state: &mut VmMemoryRegionState,
@@ -888,13 +924,13 @@ fn handle_readable_event<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     vcpu_control_channels: &[mpsc::Sender<VcpuControl>],
     suspended_pvclock_state: &mut Option<hypervisor::ClockState>,
 ) -> Result<Option<ExitState>> {
-    let mut execute_vm_request = |request: VmRequest, guest_os: &mut RunnableLinuxVm<V, Vcpu>| {
+    let mut execute_vm_request = |request: VmRequest, guest_os: &mut RunnableLinuxVm| {
         if let VmRequest::Exit = request {
             return (VmResponse::Ok, Some(VmRunMode::Exiting));
         }
         let vcpu_size = vcpu_boxes.lock().len();
         let resp = request.execute(
-            &guest_os.vm,
+            &*guest_os.vm,
             disk_host_tubes,
             &[],
             &mut guest_os.pm,
@@ -944,9 +980,17 @@ fn handle_readable_event<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
                         info!("vcpu crashed");
                         Some(ExitState::Crash)
                     }
+                    VmEventType::DeviceCrashed => {
+                        info!("device crashed");
+                        Some(ExitState::Crash)
+                    }
                     VmEventType::Panic(_) => {
                         error!("got pvpanic event. this event is not expected on Windows.");
                         None
+                    }
+                    VmEventType::GuestPanic => {
+                        info!("guest panic event");
+                        Some(ExitState::GuestPanic)
                     }
                     VmEventType::WatchdogReset => {
                         info!("vcpu stall detected");
@@ -1118,9 +1162,9 @@ fn handle_readable_event<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
 ///
 /// Returns the exit state, if it changed due to a run mode change.
 /// None otherwise.
-fn handle_run_mode_change_for_vm_request<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
+fn handle_run_mode_change_for_vm_request(
     run_mode_opt: &Option<VmRunMode>,
-    guest_os: &mut RunnableLinuxVm<V, Vcpu>,
+    guest_os: &mut RunnableLinuxVm,
 ) -> Option<ExitState> {
     if let Some(run_mode) = run_mode_opt {
         info!("control socket changed run mode to {}", run_mode);
@@ -1142,7 +1186,7 @@ pub enum VmMemoryHandlerRequest {
 
 fn vm_memory_handler_thread(
     control_tubes: Vec<Tube>,
-    mut vm: impl Vm,
+    vm: Arc<dyn Vm>,
     sys_allocator_mutex: Arc<Mutex<SystemAllocator>>,
     mut gralloc: RutabagaGralloc,
     handler_control: Tube,
@@ -1197,7 +1241,7 @@ fn vm_memory_handler_thread(
                         match tube.recv::<VmMemoryRequest>() {
                             Ok(request) => {
                                 let response = request.execute(
-                                    &mut vm,
+                                    &*vm,
                                     &mut sys_allocator_mutex.lock(),
                                     &mut gralloc,
                                     None,
@@ -1257,8 +1301,8 @@ fn create_control_server(
     Ok::<Option<ControlServer>, anyhow::Error>(None)
 }
 
-fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
-    mut guest_os: RunnableLinuxVm<V, Vcpu>,
+fn run_control(
+    mut guest_os: RunnableLinuxVm,
     sys_allocator: SystemAllocator,
     control_tubes: Vec<TaggedControlTube>,
     irq_control_tubes: Vec<Tube>,
@@ -1308,10 +1352,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     // us avoid approaching the Windows WaitForMultipleObjects 64-object limit.
     let irq_join_handle = IrqWaitWorker::start(
         irq_handler_control_for_worker,
-        guest_os
-            .irq_chip
-            .try_box_clone()
-            .exit_context(Exit::CloneEvent, "failed to clone irq chip")?,
+        guest_os.irq_chip.clone(),
         irq_control_tubes,
         sys_allocator_mutex.clone(),
     );
@@ -1338,7 +1379,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     let vm_memory_handler_thread_join_handle = std::thread::Builder::new()
         .name("vm_memory_handler_thread".into())
         .spawn({
-            let vm = guest_os.vm.try_clone().context("failed to clone Vm")?;
+            let vm = guest_os.vm.clone();
             let sys_allocator_mutex = sys_allocator_mutex.clone();
             move || {
                 vm_memory_handler_thread(
@@ -1390,7 +1431,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     };
 
     let vcpus: Vec<Option<_>> = match guest_os.vcpus.take() {
-        Some(vec) => vec.into_iter().map(|vcpu| Some(vcpu)).collect(),
+        Some(vec) => vec.into_iter().map(Some).collect(),
         None => iter::repeat_with(|| None)
             .take(guest_os.vcpu_count)
             .collect(),
@@ -1404,7 +1445,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
 
     let original_terminal_mode = stdin().set_raw_mode().ok();
 
-    let vcpu_boxes: Arc<Mutex<Vec<Box<dyn VcpuArch>>>> = Arc::new(Mutex::new(Vec::new()));
+    let vcpu_boxes: Arc<Mutex<Vec<Arc<dyn VcpuArch>>>> = Arc::new(Mutex::new(Vec::new()));
     let run_mode_arc = Arc::new(VcpuRunMode::default());
 
     let run_mode_state = if suspended {
@@ -1476,15 +1517,10 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
             &irq_handler_control,
             &device_ctrl_tube,
             guest_os.vcpu_count,
-            |image| {
-                guest_os
-                    .irq_chip
-                    .try_box_clone()?
-                    .restore(image, guest_os.vcpu_count)
-            },
+            |image| guest_os.irq_chip.restore(image, guest_os.vcpu_count),
             /* require_encrypted= */ false,
             &mut suspended_pvclock_state,
-            &guest_os.vm,
+            &*guest_os.vm,
         )?;
         // Allow the vCPUs to start for real.
         kick_all_vcpus(
@@ -1700,7 +1736,7 @@ where
 fn kick_all_vcpus(
     run_mode: &VcpuRunMode,
     vcpu_control_channels: &[mpsc::Sender<VcpuControl>],
-    vcpu_boxes: &Mutex<Vec<Box<dyn VcpuArch>>>,
+    vcpu_boxes: &Mutex<Vec<Arc<dyn VcpuArch>>>,
     irq_chip: &dyn IrqChipArch,
     #[cfg(feature = "pvclock")] pvclock_host_tube: &Option<Tube>,
     resume_notify_devices: &[Arc<Mutex<dyn BusResumeDevice>>],
@@ -1761,7 +1797,7 @@ fn kick_all_vcpus(
 fn kick_vcpu(
     run_mode: &VcpuRunMode,
     vcpu_control_channels: &[mpsc::Sender<VcpuControl>],
-    vcpu_boxes: &Mutex<Vec<Box<dyn VcpuArch>>>,
+    vcpu_boxes: &Mutex<Vec<Arc<dyn VcpuArch>>>,
     irq_chip: &dyn IrqChipArch,
     index: usize,
     msg: VcpuControl,
@@ -1800,7 +1836,7 @@ fn kick_vcpu(
 /// though devices on the host will continue to run.
 pub(crate) fn suspend_all_vcpus(
     run_mode: &VcpuRunMode,
-    vcpu_boxes: &Mutex<Vec<Box<dyn VcpuArch>>>,
+    vcpu_boxes: &Mutex<Vec<Arc<dyn VcpuArch>>>,
     irq_chip: &dyn IrqChipArch,
     #[cfg(feature = "pvclock")] pvclock_host_tube: &Option<Tube>,
 ) {
@@ -1822,7 +1858,7 @@ pub(crate) fn suspend_all_vcpus(
 /// Resumes all VCPUs.
 pub(crate) fn resume_all_vcpus(
     run_mode: &VcpuRunMode,
-    vcpu_boxes: &Mutex<Vec<Box<dyn VcpuArch>>>,
+    vcpu_boxes: &Mutex<Vec<Arc<dyn VcpuArch>>>,
     irq_chip: &dyn IrqChipArch,
     #[cfg(feature = "pvclock")] pvclock_host_tube: &Option<Tube>,
 ) {
@@ -1908,8 +1944,7 @@ fn create_whpx_vm(
     no_smt: bool,
     apic_emulation: bool,
     force_calibrated_tsc_leaf: bool,
-    vm_evt_wrtube: SendTube,
-) -> Result<WhpxVm> {
+) -> Result<Arc<WhpxVm>> {
     let cpu_config = hypervisor::CpuConfigX86_64::new(
         force_calibrated_tsc_leaf,
         false, /* host_cpu_topology */
@@ -1938,17 +1973,10 @@ fn create_whpx_vm(
         adjust_cpuid(entry, &ctx);
     }
 
-    let vm = WhpxVm::new(
-        &whpx,
-        cpu_count,
-        mem,
-        cpuid,
-        apic_emulation,
-        Some(vm_evt_wrtube),
-    )
-    .exit_context(Exit::WhpxSetupError, "failed to create WHPX vm")?;
+    let vm = WhpxVm::new(&whpx, cpu_count, mem, cpuid, apic_emulation)
+        .exit_context(Exit::WhpxSetupError, "failed to create WHPX vm")?;
 
-    Ok(vm)
+    Ok(Arc::new(vm))
 }
 
 #[cfg(feature = "gvm")]
@@ -1961,24 +1989,21 @@ fn create_gvm_irq_chip(vm: &GvmVm, vcpu_count: usize) -> base::Result<GvmIrqChip
 #[cfg(feature = "whpx")]
 #[cfg(target_arch = "x86_64")]
 fn create_whpx_split_irq_chip(
-    vm: &WhpxVm,
+    vm: Arc<WhpxVm>,
     ioapic_device_tube: Tube,
 ) -> base::Result<WhpxSplitIrqChip> {
     info!("Creating WHPX split irqchip");
     WhpxSplitIrqChip::new(
-        vm.try_clone()?,
+        vm,
         ioapic_device_tube,
         None, // ioapic_pins
     )
 }
 
-fn create_userspace_irq_chip<Vcpu>(
+fn create_userspace_irq_chip(
     vcpu_count: usize,
     ioapic_device_tube: Tube,
-) -> base::Result<UserspaceIrqChip<Vcpu>>
-where
-    Vcpu: VcpuArch + 'static,
-{
+) -> base::Result<UserspaceIrqChip> {
     info!("Creating userspace irqchip");
     let irq_chip =
         UserspaceIrqChip::new(vcpu_count, ioapic_device_tube, /* ioapic_pins: */ None)?;
@@ -2070,16 +2095,22 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
             .checked_mul(1024 * 1024)
             .ok_or_else(|| anyhow!("requested memory size too large"))?,
         swiotlb,
-        vcpu_count: cfg.vcpu_count.unwrap_or(1),
         fw_cfg_enable: false,
         bootorder_fw_cfg_blob: Vec::new(),
         vcpu_affinity: cfg.vcpu_affinity.clone(),
-        cpu_clusters: cfg.cpu_clusters.clone(),
-        cpu_capacity: cfg.cpu_capacity.clone(),
+        vcpu_clusters: cfg.cpu_clusters.clone(),
+        vcpu_properties: arch::derive_vcpu_properties(
+            cfg.vcpu_count.unwrap_or(1),
+            &cfg.cpu_capacity,
+            &cfg.dynamic_power_coefficient,
+            &Default::default(),
+        ),
+        dev_pm: None,
         no_smt: cfg.no_smt,
         hugepages: cfg.hugepages,
         hv_cfg: hypervisor::Config {
             protection_type: cfg.protection_type,
+            force_disable_readonly_mem: cfg.force_disable_readonly_mem,
         },
         vm_image,
         android_fstab: cfg
@@ -2118,33 +2149,11 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
         pci_config: cfg.pci_config,
         #[cfg(target_arch = "x86_64")]
         smbios: cfg.smbios.clone(),
-        dynamic_power_coefficient: cfg.dynamic_power_coefficient.clone(),
+        smccc_trng: cfg.smccc_trng,
         #[cfg(target_arch = "x86_64")]
         break_linux_pci_config_io: cfg.break_linux_pci_config_io,
         boot_cpu: cfg.boot_cpu,
     })
-}
-
-// Enum that allows us to assign a variable to what is essentially a &dyn IrqChipArch.
-enum WindowsIrqChip<V: VcpuArch> {
-    Userspace(UserspaceIrqChip<V>),
-    #[cfg(feature = "gvm")]
-    Gvm(GvmIrqChip),
-    #[cfg(feature = "whpx")]
-    WhpxSplit(WhpxSplitIrqChip),
-}
-
-impl<V: VcpuArch> WindowsIrqChip<V> {
-    // Convert our enum to a &mut dyn IrqChipArch
-    fn as_mut(&mut self) -> &mut dyn IrqChipArch {
-        match self {
-            WindowsIrqChip::Userspace(i) => i,
-            #[cfg(feature = "gvm")]
-            WindowsIrqChip::Gvm(i) => i,
-            #[cfg(feature = "whpx")]
-            WindowsIrqChip::WhpxSplit(i) => i,
-        }
-    }
 }
 
 /// Storage for the VM TSC offset for each vcpu. Stored in a static because the tracing thread will
@@ -2339,17 +2348,17 @@ fn run_config_inner(
             info!("Creating HAXM ghaxm={}", get_use_ghaxm());
             let haxm = Haxm::new()?;
             let guest_mem = create_guest_memory(&components, &arch_memory_layout, &haxm)?;
-            let vm = create_haxm_vm(haxm, guest_mem, &cfg.kernel_log_file)?;
+            let vm = Arc::new(create_haxm_vm(haxm, guest_mem, &cfg.kernel_log_file)?);
             let (ioapic_host_tube, ioapic_device_tube) =
                 Tube::pair().exit_context(Exit::CreateTube, "failed to create tube")?;
             let irq_chip =
-                create_userspace_irq_chip::<HaxmVcpu>(components.vcpu_count, ioapic_device_tube)?;
-            run_vm::<HaxmVcpu, HaxmVm>(
+                create_userspace_irq_chip(components.vcpu_properties.len(), ioapic_device_tube)?;
+            run_vm(
                 cfg,
                 components,
                 &arch_memory_layout,
                 vm,
-                WindowsIrqChip::Userspace(irq_chip).as_mut(),
+                Arc::new(irq_chip),
                 Some(ioapic_host_tube),
                 vm_evt_wrtube,
                 vm_evt_rdtube,
@@ -2380,17 +2389,16 @@ fn run_config_inner(
             let vm = create_whpx_vm(
                 whpx,
                 guest_mem,
-                components.vcpu_count,
+                components.vcpu_properties.len(),
                 no_smt,
                 apic_emulation_supported && irq_chip == IrqChipKind::Split,
                 cfg.force_calibrated_tsc_leaf,
-                vm_evt_wrtube
-                    .try_clone()
-                    .expect("could not clone vm_evt_wrtube"),
             )?;
 
-            let mut irq_chip = match irq_chip {
-                IrqChipKind::Kernel => unimplemented!("Kernel irqchip mode not supported by WHPX"),
+            let irq_chip: Arc<dyn IrqChipArch> = match irq_chip {
+                IrqChipKind::Kernel {} => {
+                    unimplemented!("Kernel irqchip mode not supported by WHPX")
+                }
                 IrqChipKind::Split => {
                     if !apic_emulation_supported {
                         panic!(
@@ -2398,21 +2406,19 @@ fn run_config_inner(
                                local apic emulation"
                         );
                     }
-                    WindowsIrqChip::WhpxSplit(create_whpx_split_irq_chip(&vm, ioapic_device_tube)?)
+                    Arc::new(create_whpx_split_irq_chip(vm.clone(), ioapic_device_tube)?)
                 }
-                IrqChipKind::Userspace => {
-                    WindowsIrqChip::Userspace(create_userspace_irq_chip::<WhpxVcpu>(
-                        components.vcpu_count,
-                        ioapic_device_tube,
-                    )?)
-                }
+                IrqChipKind::Userspace => Arc::new(create_userspace_irq_chip(
+                    components.vcpu_properties.len(),
+                    ioapic_device_tube,
+                )?),
             };
-            run_vm::<WhpxVcpu, WhpxVm>(
+            run_vm(
                 cfg,
                 components,
                 &arch_memory_layout,
                 vm,
-                irq_chip.as_mut(),
+                irq_chip,
                 Some(ioapic_host_tube),
                 vm_evt_wrtube,
                 vm_evt_rdtube,
@@ -2425,28 +2431,28 @@ fn run_config_inner(
             let guest_mem = create_guest_memory(&components, &arch_memory_layout, &gvm)?;
             let vm = create_gvm_vm(gvm, guest_mem)?;
             let ioapic_host_tube;
-            let mut irq_chip = match cfg.irq_chip.unwrap_or(IrqChipKind::Kernel) {
+            let irq_chip: Arc<dyn IrqChipArch> = match cfg.irq_chip.unwrap_or(IrqChipKind::Kernel) {
                 IrqChipKind::Split => unimplemented!("Split irqchip mode not supported by GVM"),
                 IrqChipKind::Kernel => {
                     ioapic_host_tube = None;
-                    WindowsIrqChip::Gvm(create_gvm_irq_chip(&vm, components.vcpu_count)?)
+                    Arc::new(create_gvm_irq_chip(&vm, components.vcpu_properties.len())?)
                 }
                 IrqChipKind::Userspace => {
                     let (host_tube, ioapic_device_tube) =
                         Tube::pair().exit_context(Exit::CreateTube, "failed to create tube")?;
                     ioapic_host_tube = Some(host_tube);
-                    WindowsIrqChip::Userspace(create_userspace_irq_chip::<GvmVcpu>(
-                        components.vcpu_count,
+                    Arc::new(create_userspace_irq_chip(
+                        components.vcpu_properties.len(),
                         ioapic_device_tube,
                     )?)
                 }
             };
-            run_vm::<GvmVcpu, GvmVm>(
+            run_vm(
                 cfg,
                 components,
                 &arch_memory_layout,
                 vm,
-                irq_chip.as_mut(),
+                irq_chip.into_arc(),
                 ioapic_host_tube,
                 vm_evt_wrtube,
                 vm_evt_rdtube,
@@ -2456,20 +2462,16 @@ fn run_config_inner(
 }
 
 #[cfg(any(feature = "haxm", feature = "gvm", feature = "whpx"))]
-fn run_vm<Vcpu, V>(
+fn run_vm(
     #[allow(unused_mut)] mut cfg: Config,
     #[allow(unused_mut)] mut components: VmComponents,
     arch_memory_layout: &<Arch as LinuxArch>::ArchMemoryLayout,
-    mut vm: V,
-    irq_chip: &mut dyn IrqChipArch,
+    vm: Arc<dyn VmArch>,
+    irq_chip: Arc<dyn IrqChipArch>,
     ioapic_host_tube: Option<Tube>,
     vm_evt_wrtube: SendTube,
     vm_evt_rdtube: RecvTube,
-) -> Result<ExitState>
-where
-    Vcpu: VcpuArch + 'static,
-    V: VmArch + 'static,
-{
+) -> Result<ExitState> {
     let vm_memory_size_mb = components.memory_size / (1024 * 1024);
     let mut control_tubes = Vec::new();
     let mut irq_control_tubes = Vec::new();
@@ -2523,7 +2525,7 @@ where
 
     let pstore_size = components.pstore.as_ref().map(|pstore| pstore.size as u64);
     let mut sys_allocator = SystemAllocator::new(
-        Arch::get_system_allocator_config(&vm, arch_memory_layout),
+        Arch::get_system_allocator_config(&*vm, arch_memory_layout),
         pstore_size,
         &cfg.mmio_address_ranges,
     )
@@ -2533,7 +2535,7 @@ where
     let ramoops_region = match &components.pstore {
         Some(pstore) => Some(
             arch::pstore::create_memory_region(
-                &mut vm,
+                &*vm,
                 sys_allocator.reserved_region().unwrap(),
                 pstore,
             )
@@ -2553,7 +2555,8 @@ where
         .context("failed to calculate init balloon size")?;
 
     let tsc_state = devices::tsc::tsc_state().exit_code(Exit::TscCalibrationFailed)?;
-    let tsc_sync_mitigations = get_tsc_sync_mitigations(&tsc_state, components.vcpu_count);
+    let tsc_sync_mitigations =
+        get_tsc_sync_mitigations(&tsc_state, components.vcpu_properties.len());
 
     if tsc_state.core_grouping.size() > 1 {
         // Host TSCs are not in sync, log a metric about it.
@@ -2586,6 +2589,10 @@ where
                     .with_context(|| {
                         format!("failed to open device tree overlay {}", o.path.display())
                     })?,
+                symbol_allowlist: o
+                    .select_symbols
+                    .clone()
+                    .map(|v| v.into_iter().collect::<std::collections::BTreeSet<_>>()),
             })
         })
         .collect::<Result<Vec<DtbOverlay>>>()?;
@@ -2648,7 +2655,7 @@ where
     let mut vcpu_ids = Vec::new();
 
     let (vwmdt_host_tube, vmwdt_device_tube) = Tube::pair().context("failed to create tube")?;
-    let windows = Arch::build_vm::<V, Vcpu>(
+    let windows = Arch::build_vm(
         components,
         arch_memory_layout,
         &vm_evt_wrtube,
@@ -2659,7 +2666,7 @@ where
         vm,
         ramoops_region,
         pci_devices,
-        irq_chip,
+        irq_chip.clone(),
         &mut vcpu_ids,
         cfg.dump_device_tree_blob.clone(),
         /* debugcon_jail= */ None,

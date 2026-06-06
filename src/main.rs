@@ -27,16 +27,14 @@ use base::syslog::LogConfig;
 use cmdline::RunCommand;
 mod crosvm;
 use crosvm::cmdline;
-#[cfg(feature = "plugin")]
-use crosvm::config::executable_is_plugin;
 use crosvm::config::Config;
-use devices::virtio::vhost::user::device::run_block_device;
+use devices::virtio::vhost_user_backend::run_block_device;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::device::run_gpu_device;
+use devices::virtio::vhost_user_backend::run_gpu_device;
 #[cfg(feature = "net")]
-use devices::virtio::vhost::user::device::run_net_device;
+use devices::virtio::vhost_user_backend::run_net_device;
 #[cfg(feature = "audio")]
-use devices::virtio::vhost::user::device::run_snd_device;
+use devices::virtio::vhost_user_backend::run_snd_device;
 #[cfg(feature = "composite-disk")]
 use disk::create_composite_disk;
 #[cfg(feature = "composite-disk")]
@@ -151,28 +149,13 @@ fn run_vm(cmd: RunCommand, log_config: LogConfig) -> Result<CommandStatus> {
     let cfg = match TryInto::<Config>::try_into(cmd) {
         Ok(cfg) => cfg,
         Err(e) => {
-            eprintln!("{}", e);
+            eprintln!("{e}");
             return Err(anyhow!("{}", e));
         }
     };
 
     if let Some(ref name) = cfg.name {
         set_thread_name(name).context("Failed to set the name")?;
-    }
-
-    #[cfg(feature = "plugin")]
-    if executable_is_plugin(&cfg.executable_path) {
-        let res = match crosvm::plugin::run_config(cfg) {
-            Ok(_) => {
-                info!("crosvm and plugin have exited normally");
-                Ok(CommandStatus::SuccessOrVmStop)
-            }
-            Err(e) => {
-                eprintln!("{:#}", e);
-                Err(e)
-            }
-        };
-        return res;
     }
 
     #[cfg(feature = "crash-report")]
@@ -267,7 +250,7 @@ fn balloon_stats(cmd: cmdline::BalloonStatsCommand) -> std::result::Result<(), (
     let request = &VmRequest::BalloonCommand(command);
     let response = handle_request(request, cmd.socket_path)?;
     match serde_json::to_string_pretty(&response) {
-        Ok(response_json) => println!("{}", response_json),
+        Ok(response_json) => println!("{response_json}"),
         Err(e) => {
             error!("Failed to serialize into JSON: {}", e);
             return Err(());
@@ -407,9 +390,9 @@ fn create_composite(cmd: cmdline::CreateCompositeCommand) -> std::result::Result
     use std::path::PathBuf;
 
     let composite_image_path = &cmd.path;
-    let zero_filler_path = format!("{}.filler", composite_image_path);
-    let header_path = format!("{}.header", composite_image_path);
-    let footer_path = format!("{}.footer", composite_image_path);
+    let zero_filler_path = format!("{composite_image_path}.filler");
+    let header_path = format!("{composite_image_path}.header");
+    let footer_path = format!("{composite_image_path}.footer");
 
     let mut composite_image_file = OpenOptions::new()
         .create(true)
@@ -629,11 +612,11 @@ fn modify_gpu(cmd: cmdline::GpuCommand) -> std::result::Result<(), ()> {
     };
     match result {
         Ok(response) => {
-            println!("{}", response);
+            println!("{response}");
             Ok(())
         }
         Err(e) => {
-            println!("error {}", e);
+            println!("error {e}");
             Err(())
         }
     }
@@ -675,11 +658,11 @@ fn modify_usb(cmd: cmdline::UsbCommand) -> std::result::Result<(), ()> {
     };
     match result {
         Ok(response) => {
-            println!("{}", response);
+            println!("{response}");
             Ok(())
         }
         Err(e) => {
-            println!("error {}", e);
+            println!("error {e}");
             Err(())
         }
     }
@@ -708,7 +691,7 @@ fn pkg_version() -> std::result::Result<(), ()> {
 
     print!("crosvm {}", VERSION.unwrap_or("UNKNOWN"));
     match PKG_VERSION {
-        Some(v) => println!("-{}", v),
+        Some(v) => println!("-{v}"),
         None => println!(),
     }
     Ok(())

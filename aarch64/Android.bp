@@ -41,12 +41,61 @@ rust_library {
         "libkernel_loader",
         "liblibc",
         "libminijail_rust",
-        "librand-0.8",
+        "librand",
         "libresources",
-        "libswap",
         "libsync_rust",
         "libthiserror",
         "libvm_control",
+        "libvm_memory",
+    ],
+    proc_macros: ["libremain"],
+    apex_available: ["com.android.virt"],
+    target: {
+        // It is necessary to disable this specifically as well as the arch below, because
+        // crosvm_defaults enables it and the more specific target apparently takes precedence over
+        // the less specific arch.
+        linux_glibc_x86_64: {
+            enabled: false,
+        },
+        linux_musl_x86_64: {
+            enabled: false,
+        },
+    },
+    arch: {
+        x86_64: {
+            enabled: false,
+        },
+    },
+
+}
+
+rust_library {
+    name: "libaarch64_minimal",
+    defaults: ["crosvm_defaults"],
+    host_supported: true,
+    crate_name: "aarch64",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/lib.rs",
+    edition: "2021",
+    rustlibs: [
+        "libaarch64_sys_reg",
+        "libanyhow",
+        "libarch_minimal",
+        "libbase_rust",
+        "libcros_fdt",
+        "libdevices_minimal",
+        "libhypervisor",
+        "libjail",
+        "libkernel_cmdline",
+        "libkernel_loader",
+        "liblibc",
+        "libminijail_rust",
+        "librand",
+        "libresources",
+        "libsync_rust",
+        "libthiserror",
+        "libvm_control_minimal",
         "libvm_memory",
     ],
     proc_macros: ["libremain"],

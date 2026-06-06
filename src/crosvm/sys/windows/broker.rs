@@ -70,27 +70,27 @@ use devices::virtio::gpu::AudioDeviceMode;
 #[cfg(feature = "audio")]
 use devices::virtio::snd::parameters::Parameters as SndParameters;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::device::gpu::sys::windows::GpuBackendConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::GpuBackendConfig;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::device::gpu::sys::windows::GpuVmmConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::GpuVmmConfig;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::device::gpu::sys::windows::InputEventBackendConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::InputEventBackendConfig;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::device::gpu::sys::windows::InputEventSplitConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::InputEventSplitConfig;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::device::gpu::sys::windows::InputEventVmmConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::InputEventVmmConfig;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::device::gpu::sys::windows::WindowProcedureThreadSplitConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::WindowProcedureThreadSplitConfig;
 #[cfg(feature = "gpu")]
-use devices::virtio::vhost::user::device::gpu::sys::windows::WindowProcedureThreadVmmConfig;
+use devices::virtio::vhost_user_backend::gpu::sys::windows::WindowProcedureThreadVmmConfig;
 #[cfg(feature = "audio")]
-use devices::virtio::vhost::user::device::snd::sys::windows::SndBackendConfig;
+use devices::virtio::vhost_user_backend::snd::sys::windows::SndBackendConfig;
 #[cfg(feature = "audio")]
-use devices::virtio::vhost::user::device::snd::sys::windows::SndSplitConfig;
+use devices::virtio::vhost_user_backend::snd::sys::windows::SndSplitConfig;
 #[cfg(feature = "audio")]
-use devices::virtio::vhost::user::device::snd::sys::windows::SndVmmConfig;
+use devices::virtio::vhost_user_backend::snd::sys::windows::SndVmmConfig;
 #[cfg(feature = "net")]
-use devices::virtio::vhost::user::device::NetBackendConfig;
+use devices::virtio::vhost_user_backend::NetBackendConfig;
 use devices::virtio::DeviceType;
 #[cfg(feature = "gpu")]
 use gpu_display::EventDevice;
@@ -979,8 +979,7 @@ impl Supervisor {
             // it reproduced consistently. So since we're panicking, we'll be careful.
             self.children.clear();
             panic!(
-                "Broker must supervise exactly one main process. Got {} main process(es).",
-                main_processes,
+                "Broker must supervise exactly one main process. Got {main_processes} main process(es).",
             )
         }
     }
@@ -1223,7 +1222,7 @@ fn start_up_block_backends(
 
         let startup_args = CommonChildStartupArgs::new(
             log_args,
-            get_log_path(cfg, &format!("disk_{}_syslog.log", index)),
+            get_log_path(cfg, &format!("disk_{index}_syslog.log")),
             #[cfg(feature = "crash-report")]
             create_crash_report_attrs(cfg, &format!("{}_{}", product_type::DISK, index)),
             #[cfg(feature = "process-invariants")]
@@ -1261,8 +1260,8 @@ fn spawn_block_backend(
     let block_child = spawn_child(
         current_exe().unwrap().to_str().unwrap(),
         ["device", "block"],
-        get_log_path(cfg, &format!("disk_{}_stdout.log", log_index)),
-        get_log_path(cfg, &format!("disk_{}_stderr.log", log_index)),
+        get_log_path(cfg, &format!("disk_{log_index}_stdout.log")),
+        get_log_path(cfg, &format!("disk_{log_index}_stderr.log")),
         ProcessType::Block,
         children,
         wait_ctx,

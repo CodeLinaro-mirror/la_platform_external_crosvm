@@ -44,6 +44,7 @@ mknodat: 1
 newfstatat: 1
 open: return ENOENT
 openat: 1
+openat2: 1
 preadv: 1
 pwritev: 1
 renameat2: 1
@@ -52,6 +53,7 @@ setresuid: 1
 symlinkat: 1
 statx: 1
 umask: 1
+unlink: 1
 unlinkat: 1
 utimensat: 1
 prctl: arg0 == PR_SET_NAME || arg0 == PR_SET_SECUREBITS || arg0 == PR_GET_SECUREBITS

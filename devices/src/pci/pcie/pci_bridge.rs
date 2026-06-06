@@ -210,8 +210,7 @@ fn finalize_window(
         ) {
             Ok(addr) => Ok((addr, size)),
             Err(e) => Err(PciDeviceError::PciBusWindowAllocationFailure(format!(
-                "failed to allocate bridge window: {}",
-                e
+                "failed to allocate bridge window: {e}"
             ))),
         }
     } else {
@@ -243,6 +242,7 @@ impl PciDevice for PciBridge {
     ) -> std::result::Result<PciAddress, PciDeviceError> {
         let address = self.device.lock().allocate_address(resources)?;
         self.pci_address = Some(address);
+        self.msi_config.lock().set_pci_address(address);
         Ok(address)
     }
 

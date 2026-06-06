@@ -58,8 +58,13 @@ pub use fdt::apply_device_tree_overlays;
 pub use fdt::DtbOverlay;
 #[cfg(feature = "gdb")]
 use gdbstub::arch::Arch;
+pub use hypervisor::CpuConfigArch;
+pub use hypervisor::HypervisorArch;
 use hypervisor::MemCacheType;
+pub use hypervisor::VcpuArch;
+pub use hypervisor::VcpuInitArch;
 use hypervisor::Vm;
+pub use hypervisor::VmArch;
 #[cfg(windows)]
 use jail::FakeMinijailStub as Minijail;
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -78,8 +83,6 @@ pub use serial::GetSerialCmdlineError;
 pub use serial::SERIAL_ADDR;
 use sync::Condvar;
 use sync::Mutex;
-#[cfg(any(target_os = "android", target_os = "linux"))]
-pub use sys::linux::PlatformBusResources;
 use thiserror::Error;
 use uuid::Uuid;
 use vm_control::BatControl;
@@ -92,33 +95,18 @@ use vm_memory::MemoryRegionInformation;
 use vm_memory::MemoryRegionOptions;
 
 cfg_if::cfg_if! {
-    if #[cfg(any(target_arch = "arm", target_arch = "aarch64"))] {
+    if #[cfg(target_arch = "aarch64")] {
         pub use devices::IrqChipAArch64 as IrqChipArch;
         #[cfg(feature = "gdb")]
         pub use gdbstub_arch::aarch64::AArch64 as GdbArch;
-        pub use hypervisor::CpuConfigAArch64 as CpuConfigArch;
-        pub use hypervisor::Hypervisor as HypervisorArch;
-        pub use hypervisor::VcpuAArch64 as VcpuArch;
-        pub use hypervisor::VcpuInitAArch64 as VcpuInitArch;
-        pub use hypervisor::VmAArch64 as VmArch;
     } else if #[cfg(target_arch = "riscv64")] {
         pub use devices::IrqChipRiscv64 as IrqChipArch;
         #[cfg(feature = "gdb")]
         pub use gdbstub_arch::riscv::Riscv64 as GdbArch;
-        pub use hypervisor::CpuConfigRiscv64 as CpuConfigArch;
-        pub use hypervisor::Hypervisor as HypervisorArch;
-        pub use hypervisor::VcpuInitRiscv64 as VcpuInitArch;
-        pub use hypervisor::VcpuRiscv64 as VcpuArch;
-        pub use hypervisor::VmRiscv64 as VmArch;
     } else if #[cfg(target_arch = "x86_64")] {
         pub use devices::IrqChipX86_64 as IrqChipArch;
         #[cfg(feature = "gdb")]
         pub use gdbstub_arch::x86::X86_64_SSE as GdbArch;
-        pub use hypervisor::CpuConfigX86_64 as CpuConfigArch;
-        pub use hypervisor::HypervisorX86_64 as HypervisorArch;
-        pub use hypervisor::VcpuInitX86_64 as VcpuInitArch;
-        pub use hypervisor::VcpuX86_64 as VcpuArch;
-        pub use hypervisor::VmX86_64 as VmArch;
     }
 }
 
@@ -168,17 +156,28 @@ impl FromIterator<usize> for CpuSet {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn sve_auto_default() -> bool {
+    true
+}
+
 /// The SVE config for Vcpus.
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg(target_arch = "aarch64")]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct SveConfig {
-    /// Use SVE
-    #[serde(default)]
-    pub enable: bool,
     /// Detect if SVE is available and enable accordingly. `enable` is ignored if auto is true
-    #[serde(default)]
+    #[serde(default = "sve_auto_default")]
     pub auto: bool,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Default for SveConfig {
+    fn default() -> Self {
+        SveConfig {
+            auto: sve_auto_default(),
+        }
+    }
 }
 
 /// FFA config
@@ -195,12 +194,8 @@ pub struct FfaConfig {
 
 fn parse_cpu_range(s: &str, cpuset: &mut Vec<usize>) -> Result<(), String> {
     fn parse_cpu(s: &str) -> Result<usize, String> {
-        s.parse().map_err(|_| {
-            format!(
-                "invalid CPU index {} - index must be a non-negative integer",
-                s
-            )
-        })
+        s.parse()
+            .map_err(|_| format!("invalid CPU index {s} - index must be a non-negative integer"))
     }
 
     let (first_cpu, last_cpu) = match s.split_once('-') {
@@ -210,8 +205,7 @@ fn parse_cpu_range(s: &str, cpuset: &mut Vec<usize>) -> Result<(), String> {
 
             if last_cpu < first_cpu {
                 return Err(format!(
-                    "invalid CPU range {} - ranges must be from low to high",
-                    s
+                    "invalid CPU range {s} - ranges must be from low to high"
                 ));
             }
             (first_cpu, last_cpu)
@@ -253,6 +247,24 @@ impl IntoIterator for CpuSet {
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
+    }
+}
+
+/// Selects the interface for guest-controlled power management of assigned devices.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum DevicePowerManagerConfig {
+    /// Uses the protected KVM hypercall interface.
+    PkvmHvc,
+}
+
+impl FromStr for DevicePowerManagerConfig {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pkvm-hvc" => Ok(Self::PkvmHvc),
+            _ => Err(format!("DevicePowerManagerConfig '{s}' not supported")),
+        }
     }
 }
 
@@ -315,7 +327,7 @@ impl Serialize for CpuSet {
             if start == end {
                 seq.serialize_element(&start)?;
             } else {
-                seq.serialize_element(&format!("{}-{}", start, end))?;
+                seq.serialize_element(&format!("{start}-{end}"))?;
             }
 
             Ok(())
@@ -365,7 +377,7 @@ pub struct MemoryRegionConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, FromKeyValues)]
 pub struct PciConfig {
     /// region for PCI Configuration Access Mechanism
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     pub cam: Option<MemoryRegionConfig>,
     /// region for PCIe Enhanced Configuration Access Mechanism
     #[cfg(target_arch = "x86_64")]
@@ -374,27 +386,97 @@ pub struct PciConfig {
     pub mem: Option<MemoryRegionConfig>,
 }
 
+pub const DEFAULT_CPU_CAPACITY: u32 = 1024;
+
+#[sorted]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct VcpuProperties {
+    pub capacity: Option<u32>,
+    pub dynamic_power_coefficient: Option<u32>,
+    pub frequencies: Vec<u32>,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    pub normalized_cpu_ipc_ratio: Option<u32>,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    pub vcpu_domain: Option<u32>,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    pub vcpu_domain_path: Option<PathBuf>,
+}
+
+/// Derives base VCPU properties from various config fields.
+pub fn derive_vcpu_properties(
+    vcpu_count: usize,
+    vcpu_capacity: &std::collections::BTreeMap<usize, u32>,
+    dynamic_power_coefficient: &std::collections::BTreeMap<usize, u32>,
+    vcpu_frequencies: &std::collections::BTreeMap<usize, Vec<u32>>,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    normalized_cpu_ipc_ratio: &std::collections::BTreeMap<usize, u32>,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    vcpu_domain: &std::collections::BTreeMap<usize, u32>,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    vcpu_domain_path: &std::collections::BTreeMap<usize, std::path::PathBuf>,
+) -> std::collections::BTreeMap<usize, VcpuProperties> {
+    let mut vcpu_properties = std::collections::BTreeMap::new();
+    for vcpu_id in 0..vcpu_count {
+        let vcpu_prop_capacity = vcpu_capacity.get(&vcpu_id).copied();
+
+        vcpu_properties.insert(
+            vcpu_id,
+            VcpuProperties {
+                capacity: vcpu_prop_capacity,
+                frequencies: vcpu_frequencies.get(&vcpu_id).cloned().unwrap_or_default(),
+                dynamic_power_coefficient: dynamic_power_coefficient.get(&vcpu_id).copied(),
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    any(target_os = "android", target_os = "linux")
+                ))]
+                normalized_cpu_ipc_ratio: normalized_cpu_ipc_ratio.get(&vcpu_id).copied(),
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    any(target_os = "android", target_os = "linux")
+                ))]
+                vcpu_domain: vcpu_domain.get(&vcpu_id).copied(),
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    any(target_os = "android", target_os = "linux")
+                ))]
+                vcpu_domain_path: vcpu_domain_path.get(&vcpu_id).cloned(),
+            },
+        );
+    }
+    vcpu_properties
+}
+
 /// Holds the pieces needed to build a VM. Passed to `build_vm` in the `LinuxArch` trait below to
 /// create a `RunnableLinuxVm`.
 #[sorted]
 pub struct VmComponents {
-    #[cfg(all(target_arch = "x86_64", unix))]
-    pub ac_adapter: bool,
     pub acpi_sdts: Vec<SDT>,
     pub android_fstab: Option<File>,
     pub boot_cpu: usize,
     pub bootorder_fw_cfg_blob: Vec<u8>,
     #[cfg(target_arch = "x86_64")]
     pub break_linux_pci_config_io: bool,
-    pub cpu_capacity: BTreeMap<usize, u32>,
-    pub cpu_clusters: Vec<CpuSet>,
-    #[cfg(all(
-        any(target_arch = "arm", target_arch = "aarch64"),
-        any(target_os = "android", target_os = "linux")
-    ))]
-    pub cpu_frequencies: BTreeMap<usize, Vec<u32>>,
+
     pub delay_rt: bool,
-    pub dynamic_power_coefficient: BTreeMap<usize, u32>,
+    pub dev_pm: Option<DevicePowerManagerConfig>,
     pub extra_kernel_params: Vec<String>,
     #[cfg(target_arch = "x86_64")]
     pub force_s2idle: bool,
@@ -409,11 +491,7 @@ pub struct VmComponents {
     pub no_i8042: bool,
     pub no_rtc: bool,
     pub no_smt: bool,
-    #[cfg(all(
-        any(target_arch = "arm", target_arch = "aarch64"),
-        any(target_os = "android", target_os = "linux")
-    ))]
-    pub normalized_cpu_ipc_ratios: BTreeMap<usize, u32>,
+
     pub pci_config: PciConfig,
     pub pflash_block_size: u32,
     pub pflash_image: Option<File>,
@@ -424,23 +502,18 @@ pub struct VmComponents {
     pub rt_cpus: CpuSet,
     #[cfg(target_arch = "x86_64")]
     pub smbios: SmbiosOptions,
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    pub smccc_trng: bool,
+    #[cfg(target_arch = "aarch64")]
     pub sve_config: SveConfig,
     pub swiotlb: Option<u64>,
     pub vcpu_affinity: Option<VcpuAffinity>,
-    pub vcpu_count: usize,
+    /// List of vCPU clusters, mapped from pCPU clusters.
+    pub vcpu_clusters: Vec<CpuSet>,
+    pub vcpu_properties: BTreeMap<usize, VcpuProperties>,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub vfio_platform_pm: bool,
     #[cfg(all(
-        any(target_arch = "arm", target_arch = "aarch64"),
-        any(target_os = "android", target_os = "linux")
-    ))]
-    pub vcpu_domain_paths: BTreeMap<usize, PathBuf>,
-    #[cfg(all(
-        any(target_arch = "arm", target_arch = "aarch64"),
-        any(target_os = "android", target_os = "linux")
-    ))]
-    pub vcpu_domains: BTreeMap<usize, u32>,
-    #[cfg(all(
-        any(target_arch = "arm", target_arch = "aarch64"),
+        target_arch = "aarch64",
         any(target_os = "android", target_os = "linux")
     ))]
     pub virt_cpufreq_v2: bool,
@@ -449,13 +522,14 @@ pub struct VmComponents {
 
 /// Holds the elements needed to run a Linux VM. Created by `build_vm`.
 #[sorted]
-pub struct RunnableLinuxVm<V: VmArch, Vcpu: VcpuArch> {
+pub struct RunnableLinuxVm {
     pub bat_control: Option<BatControl>,
     pub delay_rt: bool,
     pub devices_thread: Option<std::thread::JoinHandle<()>>,
     pub hotplug_bus: BTreeMap<u8, Arc<Mutex<dyn HotPlugBus>>>,
+    pub hypercall_bus: Arc<Bus>,
     pub io_bus: Arc<Bus>,
-    pub irq_chip: Box<dyn IrqChipArch>,
+    pub irq_chip: Arc<dyn IrqChipArch>,
     pub mmio_bus: Arc<Bus>,
     pub no_smt: bool,
     pub pid_debug_label_map: BTreeMap<u32, String>,
@@ -472,8 +546,8 @@ pub struct RunnableLinuxVm<V: VmArch, Vcpu: VcpuArch> {
     pub vcpu_init: Vec<VcpuInitArch>,
     /// If vcpus is None, then it's the responsibility of the vcpu thread to create vcpus.
     /// If it's Some, then `build_vm` already created the vcpus.
-    pub vcpus: Option<Vec<Vcpu>>,
-    pub vm: V,
+    pub vcpus: Option<Vec<Arc<dyn VcpuArch>>>,
+    pub vm: Arc<dyn VmArch>,
     pub vm_request_tubes: Vec<Tube>,
 }
 
@@ -516,8 +590,8 @@ pub trait LinuxArch {
     /// # Arguments
     ///
     /// * `vm` - The virtual machine to be used as a template for the `SystemAllocator`.
-    fn get_system_allocator_config<V: Vm>(
-        vm: &V,
+    fn get_system_allocator_config(
+        vm: &dyn Vm,
         arch_memory_layout: &Self::ArchMemoryLayout,
     ) -> SystemAllocatorConfig;
 
@@ -541,7 +615,7 @@ pub trait LinuxArch {
     /// * `pflash_jail` - Jail used for pflash device created here.
     /// * `fw_cfg_jail` - Jail used for fw_cfg device created here.
     /// * `device_tree_overlays` - Device tree overlay binaries
-    fn build_vm<V, Vcpu>(
+    fn build_vm(
         components: VmComponents,
         arch_memory_layout: &Self::ArchMemoryLayout,
         vm_evt_wrtube: &SendTube,
@@ -549,10 +623,10 @@ pub trait LinuxArch {
         serial_parameters: &BTreeMap<(SerialHardware, u8), SerialParameters>,
         serial_jail: Option<Minijail>,
         battery: (Option<BatteryType>, Option<Minijail>),
-        vm: V,
+        vm: Arc<dyn VmArch>,
         ramoops_region: Option<pstore::RamoopsRegion>,
         devices: Vec<(Box<dyn BusDeviceObj>, Option<Minijail>)>,
-        irq_chip: &mut dyn IrqChipArch,
+        irq_chip: Arc<dyn IrqChipArch>,
         vcpu_ids: &mut Vec<usize>,
         dump_device_tree_blob: Option<PathBuf>,
         debugcon_jail: Option<Minijail>,
@@ -563,10 +637,7 @@ pub trait LinuxArch {
         device_tree_overlays: Vec<DtbOverlay>,
         fdt_position: Option<FdtPosition>,
         no_pmu: bool,
-    ) -> std::result::Result<RunnableLinuxVm<V, Vcpu>, Self::Error>
-    where
-        V: VmArch,
-        Vcpu: VcpuArch;
+    ) -> std::result::Result<RunnableLinuxVm, Self::Error>;
 
     /// Configures the vcpu and should be called once per vcpu from the vcpu's thread.
     ///
@@ -578,22 +649,22 @@ pub trait LinuxArch {
     /// * `vcpu` - The VCPU object to configure.
     /// * `vcpu_init` - The data required to initialize VCPU registers and other state.
     /// * `vcpu_id` - The id of the given `vcpu`.
-    /// * `num_cpus` - Number of virtual CPUs the guest will have.
+    /// * `num_vcpus` - Number of virtual CPUs the guest will have.
     /// * `cpu_config` - CPU feature configurations.
-    fn configure_vcpu<V: Vm>(
-        vm: &V,
+    fn configure_vcpu(
+        vm: &dyn Vm,
         hypervisor: &dyn HypervisorArch,
-        irq_chip: &mut dyn IrqChipArch,
-        vcpu: &mut dyn VcpuArch,
+        irq_chip: &dyn IrqChipArch,
+        vcpu: &dyn VcpuArch,
         vcpu_init: VcpuInitArch,
         vcpu_id: usize,
-        num_cpus: usize,
+        num_vcpus: usize,
         cpu_config: Option<CpuConfigArch>,
     ) -> Result<(), Self::Error>;
 
     /// Configures and add a pci device into vm
-    fn register_pci_device<V: VmArch, Vcpu: VcpuArch>(
-        linux: &mut RunnableLinuxVm<V, Vcpu>,
+    fn register_pci_device(
+        linux: &mut RunnableLinuxVm,
         device: Box<dyn PciDevice>,
         #[cfg(any(target_os = "android", target_os = "linux"))] minijail: Option<Minijail>,
         resources: &mut SystemAllocator,
@@ -615,18 +686,21 @@ pub trait LinuxArch {
 }
 
 #[cfg(feature = "gdb")]
-pub trait GdbOps<T: VcpuArch> {
+pub trait GdbOps {
     type Error: StdError;
 
     /// Reads vCPU's registers.
-    fn read_registers(vcpu: &T) -> Result<<GdbArch as Arch>::Registers, Self::Error>;
+    fn read_registers(vcpu: &dyn VcpuArch) -> Result<<GdbArch as Arch>::Registers, Self::Error>;
 
     /// Writes vCPU's registers.
-    fn write_registers(vcpu: &T, regs: &<GdbArch as Arch>::Registers) -> Result<(), Self::Error>;
+    fn write_registers(
+        vcpu: &dyn VcpuArch,
+        regs: &<GdbArch as Arch>::Registers,
+    ) -> Result<(), Self::Error>;
 
     /// Reads bytes from the guest memory.
     fn read_memory(
-        vcpu: &T,
+        vcpu: &dyn VcpuArch,
         guest_mem: &GuestMemory,
         vaddr: GuestAddress,
         len: usize,
@@ -634,7 +708,7 @@ pub trait GdbOps<T: VcpuArch> {
 
     /// Writes bytes to the specified guest memory.
     fn write_memory(
-        vcpu: &T,
+        vcpu: &dyn VcpuArch,
         guest_mem: &GuestMemory,
         vaddr: GuestAddress,
         buf: &[u8],
@@ -643,23 +717,29 @@ pub trait GdbOps<T: VcpuArch> {
     /// Reads bytes from the guest register.
     ///
     /// Returns an empty vector if `reg_id` is valid but the register is not available.
-    fn read_register(vcpu: &T, reg_id: <GdbArch as Arch>::RegId) -> Result<Vec<u8>, Self::Error>;
+    fn read_register(
+        vcpu: &dyn VcpuArch,
+        reg_id: <GdbArch as Arch>::RegId,
+    ) -> Result<Vec<u8>, Self::Error>;
 
     /// Writes bytes to the specified guest register.
     fn write_register(
-        vcpu: &T,
+        vcpu: &dyn VcpuArch,
         reg_id: <GdbArch as Arch>::RegId,
         data: &[u8],
     ) -> Result<(), Self::Error>;
 
     /// Make the next vCPU's run single-step.
-    fn enable_singlestep(vcpu: &T) -> Result<(), Self::Error>;
+    fn enable_singlestep(vcpu: &dyn VcpuArch) -> Result<(), Self::Error>;
 
     /// Get maximum number of hardware breakpoints.
-    fn get_max_hw_breakpoints(vcpu: &T) -> Result<usize, Self::Error>;
+    fn get_max_hw_breakpoints(vcpu: &dyn VcpuArch) -> Result<usize, Self::Error>;
 
     /// Set hardware breakpoints at the given addresses.
-    fn set_hw_breakpoints(vcpu: &T, breakpoints: &[GuestAddress]) -> Result<(), Self::Error>;
+    fn set_hw_breakpoints(
+        vcpu: &dyn VcpuArch,
+        breakpoints: &[GuestAddress],
+    ) -> Result<(), Self::Error>;
 }
 
 /// Errors for device manager.
@@ -685,6 +765,8 @@ pub enum DeviceRegistrationError {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[error("Allocating IRQ resource: {0}")]
     AllocateIrqResource(devices::vfio::VfioError),
+    #[error("failed to attach the device to its power domain: {0}")]
+    AttachDevicePowerDomain(anyhow::Error),
     /// Broken pci topology
     #[error("pci topology is broken")]
     BrokenPciTopology,
@@ -760,8 +842,8 @@ pub enum DeviceRegistrationError {
 }
 
 /// Config a PCI device for used by this vm.
-pub fn configure_pci_device<V: VmArch, Vcpu: VcpuArch>(
-    linux: &mut RunnableLinuxVm<V, Vcpu>,
+pub fn configure_pci_device(
+    linux: &mut RunnableLinuxVm,
     mut device: Box<dyn PciDevice>,
     #[cfg(any(target_os = "android", target_os = "linux"))] jail: Option<Minijail>,
     resources: &mut SystemAllocator,
@@ -810,7 +892,6 @@ pub fn configure_pci_device<V: VmArch, Vcpu: VcpuArch>(
 
         linux
             .irq_chip
-            .as_irq_chip_mut()
             .register_level_irq_event(gsi, &intx_event, IrqEventSource::from_device(&device))
             .map_err(DeviceRegistrationError::RegisterIrqfd)?;
     }
@@ -981,13 +1062,13 @@ pub fn assign_pci_addresses(
 /// Creates a root PCI device for use by this Vm.
 pub fn generate_pci_root(
     mut devices: Vec<(Box<dyn PciDevice>, Option<Minijail>)>,
-    irq_chip: &mut dyn IrqChip,
+    irq_chip: &dyn IrqChip,
     mmio_bus: Arc<Bus>,
     mmio_base: GuestAddress,
     mmio_register_bit_num: usize,
     io_bus: Arc<Bus>,
     resources: &mut SystemAllocator,
-    vm: &mut impl Vm,
+    mut vm: &dyn Vm,
     max_irqs: usize,
     vcfg_base: Option<u64>,
     #[cfg(feature = "swap")] swap_controller: &mut Option<swap::SwapController>,
@@ -1188,7 +1269,7 @@ pub fn generate_pci_root(
             device.on_sandboxed();
             Arc::new(Mutex::new(device))
         };
-        root.add_device(address, arced_dev.clone(), vm)
+        root.add_device(address, arced_dev.clone(), &mut vm)
             .map_err(DeviceRegistrationError::PciRootAddDevice)?;
         for range in &ranges {
             mmio_bus
@@ -1209,7 +1290,7 @@ pub fn generate_pci_root(
                 GpeScope {}.cast_to_aml_bytes(
                     &mut gpe_aml,
                     gpe_nr,
-                    format!("\\{}", acpi_path).as_str(),
+                    format!("\\{acpi_path}").as_str(),
                 );
                 if !gpe_aml.is_empty() {
                     gpe_scope_amls.insert(address, gpe_aml);
@@ -1256,21 +1337,21 @@ pub fn load_image<F>(
     image: &mut F,
     guest_addr: GuestAddress,
     max_size: u64,
-) -> Result<usize, LoadImageError>
+) -> Result<u32, LoadImageError>
 where
     F: FileReadWriteAtVolatile + FileGetLen,
 {
     let size = image.get_len().map_err(LoadImageError::GetLen)?;
 
-    if size > usize::MAX as u64 || size > max_size {
+    if size > u32::MAX as u64 || size > max_size {
         return Err(LoadImageError::ImageSizeTooLarge(size));
     }
 
     // This is safe due to the bounds check above.
-    let size = size as usize;
+    let size = size as u32;
 
     let guest_slice = guest_mem
-        .get_slice_at_addr(guest_addr, size)
+        .get_slice_at_addr(guest_addr, size as usize)
         .map_err(LoadImageError::GuestMemorySlice)?;
     image
         .read_exact_at_volatile(guest_slice, 0)
@@ -1300,7 +1381,7 @@ pub fn load_image_high<F>(
     max_guest_addr: GuestAddress,
     region_filter: Option<fn(&MemoryRegionInformation) -> bool>,
     align: u64,
-) -> Result<(GuestAddress, usize), LoadImageError>
+) -> Result<(GuestAddress, u32), LoadImageError>
 where
     F: FileReadWriteAtVolatile + FileGetLen,
 {
@@ -1315,7 +1396,7 @@ where
         return Err(LoadImageError::ZeroSizedImage);
     }
 
-    if size > usize::MAX as u64 || size > max_size {
+    if size > u32::MAX as u64 || size > max_size {
         return Err(LoadImageError::ImageSizeTooLarge(size));
     }
 
@@ -1354,10 +1435,10 @@ where
         .ok_or(LoadImageError::NoSuitableMemoryRegion)?;
 
     // This is safe due to the bounds check above.
-    let size = size as usize;
+    let size = size as u32;
 
     let guest_slice = guest_mem
-        .get_slice_at_addr(guest_addr, size)
+        .get_slice_at_addr(guest_addr, size as usize)
         .map_err(LoadImageError::GuestMemorySlice)?;
     image
         .read_exact_at_volatile(guest_slice, 0)
@@ -1479,6 +1560,6 @@ mod tests {
 
         assert_eq!(addr, GuestAddress(0xBFFF_8000));
         assert_eq!(addr.offset() % TEST_ALIGN, 0);
-        assert_eq!(size, TEST_IMAGE_SIZE as usize);
+        assert_eq!(size, TEST_IMAGE_SIZE as u32);
     }
 }

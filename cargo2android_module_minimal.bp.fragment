@@ -1,0 +1,31 @@
+host_supported: false,
+prefer_rlib: true,
+arch: {
+    x86_64: {
+        rustlibs: ["libx86_64_rust_minimal"],
+    },
+    arm64: {
+        rustlibs: ["libaarch64_minimal"],
+    },
+    riscv64: {
+        rustlibs: ["libriscv64_minimal"],
+    },
+},
+target: {
+    android: {
+        shared_libs: [
+            "libprocessgroup",
+        ],
+    },
+    linux_bionic_arm64: {
+        relative_install_path: "aarch64-linux-bionic",
+    },
+    linux_musl_arm64: {
+        relative_install_path: "aarch64-linux-musl",
+    },
+},
+ld_flags: [
+    "-Wl,--rpath,\\$$ORIGIN",
+    "-Wl,--rpath,\\$$ORIGIN/../../lib64",
+]
+

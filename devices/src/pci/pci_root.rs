@@ -26,6 +26,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use snapshot::AnySnapshot;
 use sync::Mutex;
+use vm_control::DeviceId;
+use vm_control::PciId;
 use vm_memory::GuestAddress;
 
 use crate::pci::pci_configuration::PciBarConfiguration;
@@ -41,13 +43,11 @@ use crate::pci::pci_device::PciBus;
 use crate::pci::pci_device::PciDevice;
 use crate::pci::PciAddress;
 use crate::pci::PciBarIndex;
-use crate::pci::PciId;
 use crate::pci::PCI_VENDOR_ID_INTEL;
 use crate::Bus;
 use crate::BusAccessInfo;
 use crate::BusDevice;
 use crate::BusType;
-use crate::DeviceId;
 use crate::Suspendable;
 
 // A PciDevice that holds the root hub's configuration.
@@ -175,7 +175,7 @@ struct PciRootSerializable {
 impl PciRoot {
     /// Create an empty PCI root bus.
     pub fn new(
-        vm: &mut impl Vm,
+        mut vm: &dyn Vm,
         mmio_bus: Weak<Bus>,
         mmio_base: GuestAddress,
         mmio_register_bit_num: usize,
@@ -191,7 +191,7 @@ impl PciRoot {
             .setup_mapping(
                 &PciAddress::new(0, 0, 0, 0).unwrap(),
                 &mut root.root_configuration,
-                vm,
+                &mut vm,
             )
             .context("failed to set up root configuration mapping")?;
         Ok(root)
@@ -246,11 +246,11 @@ impl PciRoot {
                 Some(format!(
                     "_SB_.{}.{}",
                     path.iter()
-                        .map(|x| format!("PC{:02X}", x))
+                        .map(|x| format!("PC{x:02X}"))
                         .collect::<Vec<String>>()
                         .join("."),
                     match device.lock().is_bridge() {
-                        Some(bus_no) => format!("PC{:02X}", bus_no),
+                        Some(bus_no) => format!("PC{bus_no:02X}"),
                         None => format!("PE{:02X}", address.devfn()),
                     }
                 ))
@@ -277,15 +277,12 @@ impl PciRoot {
     }
 
     /// Add a `device` to this root PCI bus.
-    pub fn add_device<T>(
+    pub fn add_device(
         &mut self,
         address: PciAddress,
         device: Arc<Mutex<dyn BusDevice>>,
-        mapper: &mut T,
-    ) -> Result<(), Error>
-    where
-        T: PciMmioMapper,
-    {
+        mapper: &mut (impl PciMmioMapper + ?Sized),
+    ) -> Result<(), Error> {
         // Ignore attempt to replace PCI Root host bridge.
         if !address.is_root() {
             self.pci_mmio_state
@@ -480,27 +477,15 @@ impl PciRoot {
 }
 
 impl PciRootMmioState {
-    fn setup_mapping<T>(
+    fn setup_mapping(
         &mut self,
         address: &PciAddress,
         device: &mut dyn BusDevice,
-        mapper: &mut T,
-    ) -> anyhow::Result<()>
-    where
-        T: PciMmioMapper,
-    {
-        // ANDROID(b/316956218): pKVM doesn't support readonly memslots, so return early from this
-        // function to opt-out of the optimizations that require readonly memslots. This will also
-        // affect aarch64 cuttlefish unforunately. Once we have a way to detect pKVM at runtime, we
-        // should move this check upstream.
-        if cfg!(target_arch = "aarch64") {
-            return Ok(());
-        }
-
-        // The PCI spec requires that config writes are non-posted. This requires
-        // uncached mappings in the guest. 32-bit ARM does not support flushing to
-        // PoC from userspace. The cache maintance story for riscv is unclear, so
-        // that is also not implemmented.
+        mapper: &mut (impl PciMmioMapper + ?Sized),
+    ) -> anyhow::Result<()> {
+        // The PCI spec requires that config writes are non-posted. This requires uncached mappings
+        // in the guest. The cache maintenance story for riscv is unclear, so that is not
+        // implemented.
         if cfg!(not(any(target_arch = "x86_64", target_arch = "aarch64"))) {
             return Ok(());
         }
@@ -517,7 +502,7 @@ impl PciRootMmioState {
         let (shmem, new_entry) = match self.mappings.entry(mmio_mapping_num) {
             BTreeMapEntry::Vacant(e) => {
                 let shmem = SharedMemory::new(
-                    format!("{:04x}_pci_cfg_mapping", mmio_mapping_num),
+                    format!("{mmio_mapping_num:04x}_pci_cfg_mapping"),
                     pagesize as u64,
                 )
                 .context("failed to create shmem")?;
@@ -592,7 +577,13 @@ pub trait PciMmioMapper {
     fn add_mapping(&mut self, addr: GuestAddress, shmem: &SharedMemory) -> anyhow::Result<u32>;
 }
 
-impl<T: Vm> PciMmioMapper for T {
+// The type here is a little awkward. No one can provide a `&mut` of a `Vm` for `add_mapping`
+// because it mainly exists in practice as an `Arc<dyn Vm>`, but the `add_mapping` implementation
+// for `T: Vm` doesn't actually need `&mut`. So, just add a layer of indirection: We implement the
+// trait for `&T` and so `add_mapping` ends up with `&mut &T`.
+// TODO: Consider changing `PciMmioMapper::add_mapping`'s argument to `&self`. Other users can add
+// a lock if they need `&mut`.
+impl<T: Vm + ?Sized> PciMmioMapper for &T {
     fn supports_readonly_mapping(&self) -> bool {
         self.check_capability(hypervisor::VmCap::ReadOnlyMemoryRegion)
     }
@@ -774,7 +765,7 @@ impl Suspendable for PciConfigIo {
     fn restore(&mut self, data: AnySnapshot) -> anyhow::Result<()> {
         let mut root = self.pci_root.lock();
         let deser: PciConfigIoSerializable = AnySnapshot::from_any(data)
-            .context(format!("failed to deserialize {}", self.debug_label()))?;
+            .with_context(|| format!("failed to deserialize {}", self.debug_label()))?;
         root.restore(deser.pci_root)?;
         self.config_address = deser.config_address;
         Ok(())
@@ -877,7 +868,7 @@ impl Suspendable for PciConfigMmio {
     fn restore(&mut self, data: AnySnapshot) -> anyhow::Result<()> {
         let mut root = self.pci_root.lock();
         let deser: PciConfigMmioSerializable = AnySnapshot::from_any(data)
-            .context(format!("failed to deserialize {}", self.debug_label()))?;
+            .with_context(|| format!("failed to deserialize {}", self.debug_label()))?;
         root.restore(deser.pci_root)?;
         self.register_bit_num = deser.register_bit_num;
         Ok(())
@@ -990,7 +981,7 @@ impl Suspendable for PciVirtualConfigMmio {
     fn restore(&mut self, data: AnySnapshot) -> anyhow::Result<()> {
         let mut root = self.pci_root.lock();
         let deser: PciVirtualConfigMmioSerializable = AnySnapshot::from_any(data)
-            .context(format!("failed to deserialize {}", self.debug_label()))?;
+            .with_context(|| format!("failed to deserialize {}", self.debug_label()))?;
         root.restore(deser.pci_root)?;
         self.register_bit_num = deser.register_bit_num;
 

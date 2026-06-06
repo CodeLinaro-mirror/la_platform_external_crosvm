@@ -5,13 +5,13 @@
 use std::collections::BTreeMap;
 use std::convert::TryFrom;
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use aarch64_sys_reg::AArch64SysRegId;
 use anyhow::Context;
 use base::Error;
 use base::Result;
 use cros_fdt::Fdt;
-use downcast_rs::impl_downcast;
 use libc::EINVAL;
 use serde::Deserialize;
 use serde::Serialize;
@@ -74,11 +74,10 @@ pub trait VmAArch64: Vm {
     /// Load pVM firmware for the VM, creating a memslot for it as needed.
     ///
     /// Only works on protected VMs (i.e. those that support `VmCap::Protected`).
-    fn load_protected_vm_firmware(&mut self, fw_addr: GuestAddress, fw_max_size: u64)
-        -> Result<()>;
+    fn load_protected_vm_firmware(&self, fw_addr: GuestAddress, fw_max_size: u64) -> Result<()>;
 
     /// Create a Vcpu with the specified Vcpu ID.
-    fn create_vcpu(&self, id: usize) -> Result<Box<dyn VcpuAArch64>>;
+    fn create_vcpu(&self, id: usize) -> Result<Arc<dyn VcpuAArch64>>;
 
     /// Create DT configuration node for the hypervisor.
     /// `fdt` - Fdt initialized at the root node.
@@ -195,13 +194,13 @@ pub trait VcpuAArch64: Vcpu {
         for (n, xn) in snap.x.iter_mut().enumerate() {
             *xn = self
                 .get_one_reg(VcpuRegAArch64::X(n as u8))
-                .with_context(|| format!("Failed to get X{}", n))?;
+                .with_context(|| format!("Failed to get X{n}"))?;
         }
 
         for (n, vn) in snap.v.iter_mut().enumerate() {
             *vn = self
                 .get_vector_reg(n as u8)
-                .with_context(|| format!("Failed to get V{}", n))?;
+                .with_context(|| format!("Failed to get V{n}"))?;
         }
 
         Ok(snap)
@@ -218,15 +217,15 @@ pub trait VcpuAArch64: Vcpu {
 
         for (n, xn) in snapshot.x.iter().enumerate() {
             self.set_one_reg(VcpuRegAArch64::X(n as u8), *xn)
-                .with_context(|| format!("Failed to restore X{}", n))?;
+                .with_context(|| format!("Failed to restore X{n}"))?;
         }
         for (n, vn) in snapshot.v.iter().enumerate() {
             self.set_vector_reg(n as u8, *vn)
-                .with_context(|| format!("Failed to restore V{}", n))?;
+                .with_context(|| format!("Failed to restore V{n}"))?;
         }
         for (id, val) in &snapshot.sys {
             self.set_one_reg(VcpuRegAArch64::System(*id), *val)
-                .with_context(|| format!("Failed to restore system register {:?}", id))?;
+                .with_context(|| format!("Failed to restore system register {id:?}"))?;
         }
         self.set_cache_info(snapshot.cache_arch_info.clone())
             .context("Failed to restore cache info")?;
@@ -249,8 +248,6 @@ pub struct VcpuSnapshot {
     pub cache_arch_info: BTreeMap<u8, u64>,
     pub hypervisor_data: AnySnapshot,
 }
-
-impl_downcast!(VcpuAArch64);
 
 /// Initial register state for AArch64 VCPUs.
 #[derive(Clone, Default)]

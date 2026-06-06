@@ -17,6 +17,15 @@ pub struct MultikeyBTreeMap<K1, K2, V> {
     alt: BTreeMap<K2, K1>,
 }
 
+impl<K1, K2, V> Default for MultikeyBTreeMap<K1, K2, V> {
+    fn default() -> Self {
+        Self {
+            main: BTreeMap::new(),
+            alt: BTreeMap::new(),
+        }
+    }
+}
+
 impl<K1, K2, V> MultikeyBTreeMap<K1, K2, V>
 where
     K1: Clone + Ord,
@@ -106,6 +115,14 @@ where
     pub fn clear(&mut self) {
         self.alt.clear();
         self.main.clear()
+    }
+
+    /// Calls a closure on each value in the map.
+    pub fn apply<F>(&self, f: F)
+    where
+        F: Fn(&V),
+    {
+        self.main.values().for_each(|(_k2, v)| f(v))
     }
 }
 

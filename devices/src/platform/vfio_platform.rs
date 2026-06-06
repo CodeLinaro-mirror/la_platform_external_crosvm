@@ -23,18 +23,18 @@ use hypervisor::Vm;
 use resources::SystemAllocator;
 use vfio_sys::*;
 use vm_control::api::VmMemoryClient;
+use vm_control::DeviceId;
+use vm_control::PlatformDeviceId;
 use vm_control::VmMemoryDestination;
 use vm_control::VmMemorySource;
 use vm_memory::GuestAddress;
 
-use crate::pci::CrosvmDeviceId;
 use crate::vfio::VfioDevice;
 use crate::vfio::VfioError;
 use crate::vfio::VfioIrq;
 use crate::BusAccessInfo;
 use crate::BusDevice;
 use crate::BusDeviceObj;
-use crate::DeviceId;
 use crate::IommuDevType;
 use crate::IrqEdgeEvent;
 use crate::IrqLevelEvent;
@@ -58,7 +58,7 @@ pub struct VfioPlatformDevice {
 
 impl BusDevice for VfioPlatformDevice {
     fn device_id(&self) -> DeviceId {
-        CrosvmDeviceId::VfioPlatformDevice.into()
+        PlatformDeviceId::VfioPlatformDevice.into()
     }
 
     fn debug_label(&self) -> String {
@@ -71,6 +71,20 @@ impl BusDevice for VfioPlatformDevice {
 
     fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
         self.write_mmio(info.address, data)
+    }
+
+    fn supports_power_management(&self) -> anyhow::Result<bool> {
+        Ok(self.device.supports_pm_low_power())
+    }
+
+    fn power_on(&mut self) -> anyhow::Result<()> {
+        self.device.pm_low_power_exit()?;
+        Ok(())
+    }
+
+    fn power_off(&mut self) -> anyhow::Result<()> {
+        self.device.pm_low_power_enter()?;
+        Ok(())
     }
 }
 
@@ -184,7 +198,7 @@ impl VfioPlatformDevice {
         Ok(ranges)
     }
 
-    fn region_mmap_early(&self, vm: &mut impl Vm, index: usize, start_addr: u64) {
+    fn region_mmap_early(&self, vm: &dyn Vm, index: usize, start_addr: u64) {
         if self.device.get_region_flags(index) & VFIO_REGION_INFO_FLAG_MMAP == 0 {
             return;
         }
@@ -228,7 +242,7 @@ impl VfioPlatformDevice {
     /// By default, MMIO regions are mapped lazily when the guest first accesses them. Instead,
     /// this function maps them, even if the guest might end up not accessing them. It only runs in
     /// the current thread and can therefore be called before the VM is started.
-    pub fn regions_mmap_early(&mut self, vm: &mut impl Vm) {
+    pub fn regions_mmap_early(&mut self, vm: &dyn Vm) {
         for mmio_info in self.mmio_regions.iter() {
             self.region_mmap_early(vm, mmio_info.index, mmio_info.start);
         }

@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 use aarch64::AArch64 as Arch;
 use anyhow::anyhow;
 use anyhow::Context;
@@ -105,8 +105,8 @@ impl VcpuRunMode {
     }
 }
 
-struct RunnableVcpuInfo<V> {
-    vcpu: V,
+struct RunnableVcpuInfo {
+    vcpu: Arc<dyn VcpuArch>,
     thread_priority_handle: Option<SafeMultimediaHandle>,
 }
 
@@ -138,9 +138,9 @@ impl VcpuRunThread {
 
     /// Perform WHPX-specific vcpu configurations
     #[cfg(feature = "whpx")]
-    fn whpx_configure_vcpu(vcpu: &mut dyn VcpuArch, irq_chip: &mut dyn IrqChipArch) {
+    fn whpx_configure_vcpu(vcpu: &dyn VcpuArch, irq_chip: &dyn IrqChipArch) {
         // only apply to actual WhpxVcpu instances
-        if let Some(whpx_vcpu) = vcpu.downcast_mut::<WhpxVcpu>() {
+        if let Some(whpx_vcpu) = (vcpu as &dyn std::any::Any).downcast_ref::<WhpxVcpu>() {
             // WhpxVcpu instances need to know the TSC and Lapic frequencies to handle Hyper-V MSR
             // reads and writes.
             let tsc_freq = devices::tsc::tsc_frequency()
@@ -157,40 +157,31 @@ impl VcpuRunThread {
     }
 
     // Sets up a vcpu and converts it into a runnable vcpu.
-    fn runnable_vcpu<V>(
+    fn runnable_vcpu(
         cpu_id: usize,
-        vcpu: Option<V>,
+        vcpu: Option<Arc<dyn VcpuArch>>,
         vcpu_init: VcpuInitX86_64,
-        vm: &impl VmArch,
-        irq_chip: &mut dyn IrqChipArch,
+        vm: &dyn VmArch,
+        irq_chip: &dyn IrqChipArch,
         vcpu_count: usize,
         run_rt: bool,
         vcpu_affinity: Option<CpuSet>,
         no_smt: bool,
         host_cpu_topology: bool,
         force_calibrated_tsc_leaf: bool,
-    ) -> Result<RunnableVcpuInfo<V>>
-    where
-        V: VcpuArch,
-    {
-        let mut vcpu = match vcpu {
+    ) -> Result<RunnableVcpuInfo> {
+        let vcpu = match vcpu {
             Some(v) => v,
             None => {
                 // If vcpu is None, it means this arch/hypervisor requires create_vcpu to be called
                 // from the vcpu thread.
-                match vm
-                    .create_vcpu(cpu_id)
+                vm.create_vcpu(cpu_id)
                     .exit_context(Exit::CreateVcpu, "failed to create vcpu")?
-                    .downcast::<V>()
-                {
-                    Ok(v) => *v,
-                    Err(_) => panic!("VM created wrong type of VCPU"),
-                }
             }
         };
 
         irq_chip
-            .add_vcpu(cpu_id, &vcpu)
+            .add_vcpu(cpu_id, vcpu.clone())
             .exit_context(Exit::AddIrqChipVcpu, "failed to add vcpu to irq chip")?;
 
         if let Some(affinity) = vcpu_affinity {
@@ -209,14 +200,14 @@ impl VcpuRunThread {
             None,  /* hybrid_type */
         ));
 
-        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        #[cfg(target_arch = "aarch64")]
         let cpu_config = None;
 
         Arch::configure_vcpu(
             vm,
             vm.get_hypervisor(),
             irq_chip,
-            &mut vcpu,
+            &*vcpu,
             vcpu_init,
             cpu_id,
             vcpu_count,
@@ -225,7 +216,7 @@ impl VcpuRunThread {
         .exit_context(Exit::ConfigureVcpu, "failed to configure vcpu")?;
 
         #[cfg(feature = "whpx")]
-        Self::whpx_configure_vcpu(&mut vcpu, irq_chip);
+        Self::whpx_configure_vcpu(&*vcpu, irq_chip);
 
         let mut thread_priority_handle = None;
         if run_rt {
@@ -247,13 +238,13 @@ impl VcpuRunThread {
         })
     }
 
-    pub fn run<V>(
+    pub fn run(
         &self,
-        vcpu: Option<V>,
+        vcpu: Option<Arc<dyn VcpuArch>>,
         vcpu_init: VcpuInitX86_64,
-        vcpus: Arc<Mutex<Vec<Box<dyn VcpuArch>>>>,
-        vm: impl VmArch + 'static,
-        mut irq_chip: Box<dyn IrqChipArch + 'static>,
+        vcpus: Arc<Mutex<Vec<Arc<dyn VcpuArch>>>>,
+        vm: Arc<dyn VmArch>,
+        irq_chip: Arc<dyn IrqChipArch>,
         vcpu_count: usize,
         run_rt: bool,
         vcpu_affinity: Option<CpuSet>,
@@ -263,6 +254,7 @@ impl VcpuRunThread {
         vcpu_create_barrier: Arc<Barrier>,
         mut io_bus: devices::Bus,
         mut mmio_bus: devices::Bus,
+        mut hypercall_bus: devices::Bus,
         vm_evt_wrtube: SendTube,
         run_mode_arc: Arc<VcpuRunMode>,
         #[cfg(feature = "stats")] stats: Option<Arc<Mutex<StatisticsCollector>>>,
@@ -270,10 +262,7 @@ impl VcpuRunThread {
         tsc_offset: Option<u64>,
         force_calibrated_tsc_leaf: bool,
         vcpu_control: mpsc::Receiver<VcpuControl>,
-    ) -> Result<JoinHandle<Result<()>>>
-    where
-        V: VcpuArch + 'static,
-    {
+    ) -> Result<JoinHandle<Result<()>>> {
         let context = self.clone();
         thread::Builder::new()
             .name(format!("crosvm_vcpu{}", self.cpu_id))
@@ -286,8 +275,8 @@ impl VcpuRunThread {
                         context.cpu_id,
                         vcpu,
                         vcpu_init,
-                        &vm,
-                        irq_chip.as_mut(),
+                        &*vm,
+                        irq_chip.as_ref(),
                         vcpu_count,
                         run_rt && !delay_rt,
                         vcpu_affinity,
@@ -340,12 +329,11 @@ impl VcpuRunThread {
                     }
 
                     // Clone vcpu so it can be used by the main thread to force a vcpu run to exit
-                    vcpus
-                        .lock()
-                        .push(Box::new(vcpu.try_clone().expect("Could not clone vcpu!")));
+                    vcpus.lock().push(vcpu.clone());
 
                     mmio_bus.set_access_id(context.cpu_id);
                     io_bus.set_access_id(context.cpu_id);
+                    hypercall_bus.set_access_id(context.cpu_id);
 
                     vcpu_loop(
                         &context,
@@ -354,6 +342,7 @@ impl VcpuRunThread {
                         irq_chip,
                         io_bus,
                         mmio_bus,
+                        hypercall_bus,
                         run_mode_arc,
                         #[cfg(feature = "stats")]
                         stats,
@@ -540,10 +529,10 @@ fn setup_vcpu_signal_handler() -> Result<()> {
     Ok(())
 }
 
-pub fn run_all_vcpus<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
-    vcpus: Vec<Option<Vcpu>>,
-    vcpu_boxes: Arc<Mutex<Vec<Box<dyn VcpuArch>>>>,
-    guest_os: &RunnableLinuxVm<V, Vcpu>,
+pub fn run_all_vcpus(
+    vcpus: Vec<Option<Arc<dyn VcpuArch>>>,
+    vcpu_boxes: Arc<Mutex<Vec<Arc<dyn VcpuArch>>>>,
+    guest_os: &RunnableLinuxVm,
     exit_evt: &Event,
     vm_evt_wrtube: &SendTube,
     #[cfg(feature = "stats")] stats: &Option<Arc<Mutex<StatisticsCollector>>>,
@@ -603,14 +592,8 @@ pub fn run_all_vcpus<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
             vcpu,
             vcpu_init.clone(),
             vcpu_boxes.clone(),
-            guest_os
-                .vm
-                .try_clone()
-                .exit_context(Exit::CloneEvent, "failed to clone vm")?,
-            guest_os
-                .irq_chip
-                .try_box_clone()
-                .exit_context(Exit::CloneEvent, "failed to clone event")?,
+            guest_os.vm.clone(),
+            guest_os.irq_chip.clone(),
             guest_os.vcpu_count,
             guest_os.rt_cpus.contains(&cpu_id),
             vcpu_affinity,
@@ -620,6 +603,7 @@ pub fn run_all_vcpus<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
             vcpu_create_barrier.clone(),
             (*guest_os.io_bus).clone(),
             (*guest_os.mmio_bus).clone(),
+            (*guest_os.hypercall_bus).clone(),
             vm_evt_wrtube
                 .try_clone()
                 .exit_context(Exit::CloneTube, "failed to clone tube")?,
@@ -648,21 +632,19 @@ pub fn run_all_vcpus<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     Ok((vcpu_threads, vcpu_control_channels))
 }
 
-fn vcpu_loop<V>(
+fn vcpu_loop(
     context: &VcpuRunThread,
-    mut vcpu: V,
-    vm: impl VmArch + 'static,
-    irq_chip: Box<dyn IrqChipArch + 'static>,
+    vcpu: Arc<dyn VcpuArch>,
+    vm: Arc<dyn VmArch>,
+    irq_chip: Arc<dyn IrqChipArch>,
     io_bus: Bus,
     mmio_bus: Bus,
+    hypercall_bus: Bus,
     run_mode_arc: Arc<VcpuRunMode>,
     #[cfg(feature = "stats")] stats: Option<Arc<Mutex<StatisticsCollector>>>,
     #[cfg(target_arch = "x86_64")] cpuid_context: CpuIdContext,
     vcpu_control: mpsc::Receiver<VcpuControl>,
-) -> Result<ExitState>
-where
-    V: VcpuArch + 'static,
-{
+) -> Result<ExitState> {
     #[cfg(feature = "stats")]
     let mut exit_stats = VmExitStatistics::new();
 
@@ -670,6 +652,7 @@ where
     {
         mmio_bus.stats.lock().set_enabled(stats.is_some());
         io_bus.stats.lock().set_enabled(stats.is_some());
+        hypercall_bus.stats.lock().set_enabled(stats.is_some());
         exit_stats.set_enabled(stats.is_some());
     }
 
@@ -679,7 +662,7 @@ where
         let _trace_event = trace_event!(crosvm, "vcpu loop");
         let mut check_vm_shutdown = run_mode_arc.get_mode() != VmRunMode::Running;
 
-        match irq_chip.wait_until_runnable(&vcpu).with_exit_context(
+        match irq_chip.wait_until_runnable(&*vcpu).with_exit_context(
             Exit::WaitUntilRunnable,
             || {
                 format!(
@@ -795,6 +778,10 @@ where
                         }
                     }).unwrap_or_else(|e| error!("failed to handle mmio: {}", e));
                 }
+                Ok(VcpuExit::Hypercall) => {
+                    vcpu.handle_hypercall(&mut |params| hypercall_bus.handle_hypercall(params))
+                        .unwrap_or_else(|e| error!("failed to handle hypercall: {}", e));
+                }
                 Ok(VcpuExit::IoapicEoi { vector }) => {
                     let _trace_event = trace_event!(crosvm, "VcpuExit::IoapicEoi");
                     irq_chip.broadcast_eoi(vector).unwrap_or_else(|e| {
@@ -893,7 +880,7 @@ where
             loop {
                 match *run_mode_lock {
                     VmRunMode::Running => {
-                        process_vcpu_control_messages(&mut vcpu, *run_mode_lock, &vcpu_control);
+                        process_vcpu_control_messages(&*vcpu, *run_mode_lock, &vcpu_control);
                         break;
                     }
                     VmRunMode::Suspending => {
@@ -911,6 +898,7 @@ where
                             let mut collector = stats.lock();
                             collector.pio_bus_stats.push(io_bus.stats);
                             collector.mmio_bus_stats.push(mmio_bus.stats);
+                            collector.hypercall_bus_stats.push(hypercall_bus.stats);
                             collector.vm_exit_stats.push(exit_stats);
                         }
                         return Ok(ExitState::Stop);
@@ -923,7 +911,7 @@ where
                 // our state has completely transitioned before we respond to the requestor. If
                 // we do this elsewhere, we might respond while in a partial state which could
                 // break features like snapshotting (e.g. by introducing a race condition).
-                process_vcpu_control_messages(&mut vcpu, *run_mode_lock, &vcpu_control);
+                process_vcpu_control_messages(&*vcpu, *run_mode_lock, &vcpu_control);
 
                 // Give ownership of our exclusive lock to the condition variable that
                 // will block. When the condition variable is notified, `wait` will
@@ -932,7 +920,7 @@ where
             }
         }
 
-        irq_chip.inject_interrupts(&vcpu).unwrap_or_else(|e| {
+        irq_chip.inject_interrupts(&*vcpu).unwrap_or_else(|e| {
             error!(
                 "failed to inject interrupts for vcpu {}: {}",
                 context.cpu_id, e
@@ -941,13 +929,11 @@ where
     }
 }
 
-fn process_vcpu_control_messages<V>(
-    vcpu: &mut V,
+fn process_vcpu_control_messages(
+    vcpu: &dyn VcpuArch,
     run_mode: VmRunMode,
     vcpu_control: &mpsc::Receiver<VcpuControl>,
-) where
-    V: VcpuArch + 'static,
-{
+) {
     let control_messages: Vec<VcpuControl> = vcpu_control.try_iter().collect();
 
     for msg in control_messages {
@@ -1028,7 +1014,7 @@ mod tests {
         let _ = monitor
             .run(&exit_evt)?
             .join()
-            .unwrap_or_else(|e| panic!("Thread join failed: {:?}", e));
+            .unwrap_or_else(|e| panic!("Thread join failed: {e:?}"));
         Ok(())
     }
 }

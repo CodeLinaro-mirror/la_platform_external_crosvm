@@ -24,18 +24,21 @@ use base::VolatileSlice;
 use gpu_display::*;
 use hypervisor::MemCacheType;
 use libc::c_void;
-use rutabaga_gfx::HandleType;
+use rutabaga_gfx::Resource3DInfo;
 use rutabaga_gfx::ResourceCreate3D;
 use rutabaga_gfx::ResourceCreateBlob;
 use rutabaga_gfx::Rutabaga;
 use rutabaga_gfx::RutabagaDescriptor;
 #[cfg(windows)]
-use rutabaga_gfx::RutabagaErrorKind;
+use rutabaga_gfx::RutabagaError;
 use rutabaga_gfx::RutabagaFence;
 use rutabaga_gfx::RutabagaFromRawDescriptor;
 use rutabaga_gfx::RutabagaHandle;
 use rutabaga_gfx::RutabagaIntoRawDescriptor;
 use rutabaga_gfx::RutabagaIovec;
+use rutabaga_gfx::RutabagaMesaHandle;
+#[cfg(windows)]
+use rutabaga_gfx::RutabagaUnsupported;
 use rutabaga_gfx::Transfer3D;
 use rutabaga_gfx::RUTABAGA_HANDLE_TYPE_MEM_DMABUF;
 use rutabaga_gfx::RUTABAGA_HANDLE_TYPE_MEM_OPAQUE_FD;
@@ -65,6 +68,7 @@ use super::protocol::GpuResponse::*;
 use super::protocol::GpuResponsePlaneInfo;
 use super::protocol::VirtioGpuResult;
 use super::protocol::VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE;
+use super::protocol::VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE;
 use super::protocol::VIRTIO_GPU_BLOB_MEM_HOST3D;
 use super::VirtioScanoutBlobData;
 use crate::virtio::gpu::edid::DisplayInfo;
@@ -101,6 +105,7 @@ struct VirtioGpuResource {
     scanout_data: Option<VirtioScanoutBlobData>,
     display_import: Option<u32>,
     rutabaga_external_mapping: bool,
+    guest_cpu_mappable: bool,
 
     // Only saved for snapshotting, so that we can re-attach backing iovecs with the correct new
     // host addresses.
@@ -116,12 +121,20 @@ struct VirtioGpuResourceSnapshot {
 
     backing_iovecs: Option<Vec<(GuestAddress, usize)>>,
     shmem_offset: Option<u64>,
+    scanout_data: Option<VirtioScanoutBlobData>,
+    guest_cpu_mappable: bool,
 }
 
 impl VirtioGpuResource {
     /// Creates a new VirtioGpuResource with the given metadata.  Width and height are used by the
     /// display, while size is useful for hypervisor mapping.
-    pub fn new(resource_id: u32, width: u32, height: u32, size: u64) -> VirtioGpuResource {
+    pub fn new(
+        resource_id: u32,
+        width: u32,
+        height: u32,
+        size: u64,
+        guest_cpu_mappable: bool,
+    ) -> VirtioGpuResource {
         VirtioGpuResource {
             resource_id,
             width,
@@ -131,13 +144,13 @@ impl VirtioGpuResource {
             scanout_data: None,
             display_import: None,
             rutabaga_external_mapping: false,
+            guest_cpu_mappable,
             backing_iovecs: None,
         }
     }
 
     fn snapshot(&self) -> VirtioGpuResourceSnapshot {
         // Only the 2D backend is fully supported and it doesn't use these fields. 3D is WIP.
-        assert!(self.scanout_data.is_none());
         assert!(self.display_import.is_none());
 
         VirtioGpuResourceSnapshot {
@@ -147,12 +160,21 @@ impl VirtioGpuResource {
             size: self.size,
             backing_iovecs: self.backing_iovecs.clone(),
             shmem_offset: self.shmem_offset,
+            scanout_data: self.scanout_data,
+            guest_cpu_mappable: self.guest_cpu_mappable,
         }
     }
 
     fn restore(s: VirtioGpuResourceSnapshot) -> Self {
-        let mut resource = VirtioGpuResource::new(s.resource_id, s.width, s.height, s.size);
+        let mut resource = VirtioGpuResource::new(
+            s.resource_id,
+            s.width,
+            s.height,
+            s.size,
+            s.guest_cpu_mappable,
+        );
         resource.backing_iovecs = s.backing_iovecs;
+        resource.scanout_data = s.scanout_data;
         resource
     }
 }
@@ -435,40 +457,44 @@ impl VirtioGpuScanout {
         if let Some(import_id) = resource.display_import {
             return Some(import_id);
         }
+        let blob = rutabaga.export_blob(resource.resource_id).ok()?;
 
-        let os_handle = match rutabaga.export_blob(resource.resource_id).ok()?.os_handle {
-            HandleType::Descriptor(desc) => desc,
-            #[cfg(target_os = "android")]
-            HandleType::AHardwareBuffer(handle) => {
+        let handle = match blob {
+            RutabagaHandle::AhbInfo(info) => {
                 let import_id = display
                     .borrow_mut()
                     .import_resource(
                         surface_id,
-                        DisplayExternalResourceImport::AHardwareBuffer { handle },
+                        DisplayExternalResourceImport::AHardwareBuffer { info },
                     )
                     .ok()?;
+                resource.display_import = Some(import_id);
                 return Some(import_id);
             }
+            other => RutabagaMesaHandle::try_from(other).ok()?,
         };
+        let dmabuf = to_safe_descriptor(handle.os_handle);
 
-        let dmabuf = to_safe_descriptor(os_handle);
-        let query = rutabaga.query(resource.resource_id).ok()?;
-
-        let (width, height, format, stride, offset) = match resource.scanout_data {
+        let (width, height, format, stride, offset, modifier) = match resource.scanout_data {
             Some(data) => (
                 data.width,
                 data.height,
-                data.drm_format.into(),
+                data.drm_format,
                 data.strides[0],
                 data.offsets[0],
+                0,
             ),
-            None => (
-                resource.width,
-                resource.height,
-                query.drm_fourcc,
-                query.strides[0],
-                query.offsets[0],
-            ),
+            None => {
+                let query = rutabaga.resource3d_info(resource.resource_id).ok()?;
+                (
+                    resource.width,
+                    resource.height,
+                    query.drm_fourcc,
+                    query.strides[0],
+                    query.offsets[0],
+                    query.modifier,
+                )
+            }
         };
 
         let import_id = display
@@ -479,7 +505,7 @@ impl VirtioGpuScanout {
                     descriptor: &dmabuf,
                     offset,
                     stride,
-                    modifiers: query.modifier,
+                    modifiers: modifier,
                     width,
                     height,
                     fourcc: format,
@@ -788,7 +814,7 @@ impl VirtioGpu {
         #[cfg(windows)]
         match self.rutabaga.resource_flush(resource_id) {
             Ok(_) => return Ok(OkNoData),
-            Err(e) if matches!(e.kind(), &RutabagaErrorKind::Unsupported) => {}
+            Err(RutabagaError::MesaError(RutabagaUnsupported)) => {}
             Err(e) => return Err(ErrRutabaga(e)),
         }
 
@@ -858,17 +884,27 @@ impl VirtioGpu {
     /// If supported, export the resource with the given `resource_id` to a file.
     pub fn export_resource(&mut self, resource_id: u32) -> ResourceResponse {
         let handle = match self.rutabaga.export_blob(resource_id) {
-            Ok(handle) => match handle.os_handle.try_as_descriptor() {
-                Ok(descriptor) => to_safe_descriptor(descriptor),
-                Err(_) => return ResourceResponse::Invalid,
-            },
+            Ok(handle) => {
+                let Ok(handle) = RutabagaMesaHandle::try_from(handle) else {
+                    return ResourceResponse::Invalid;
+                };
+                to_safe_descriptor(handle.os_handle)
+            }
             Err(_) => return ResourceResponse::Invalid,
         };
 
-        let q = match self.rutabaga.query(resource_id) {
+        let q = match self.rutabaga.resource3d_info(resource_id) {
             Ok(query) => query,
             Err(_) => return ResourceResponse::Invalid,
         };
+
+        // Use tracked `guest_cpu_mappable` from `VirtioGpuResource` because `rutabaga` has
+        // deprecated and unimplemented the `guest_cpu_mappable` method.
+        let guest_cpu_mappable = self
+            .resources
+            .get(&resource_id)
+            .map(|r| r.guest_cpu_mappable)
+            .unwrap_or(false);
 
         ResourceResponse::Resource(ResourceInfo::Buffer(BufferInfo {
             handle,
@@ -891,19 +927,16 @@ impl VirtioGpu {
                 },
             ],
             modifier: q.modifier,
-            guest_cpu_mappable: q.guest_cpu_mappable,
+            guest_cpu_mappable,
         }))
     }
 
     /// If supported, export the fence with the given `fence_id` to a file.
     pub fn export_fence(&mut self, fence_id: u64) -> ResourceResponse {
         match self.rutabaga.export_fence(fence_id) {
-            Ok(handle) => match handle.os_handle.try_as_descriptor() {
-                Ok(descriptor) => ResourceResponse::Resource(ResourceInfo::Fence {
-                    handle: to_safe_descriptor(descriptor),
-                }),
-                Err(_) => return ResourceResponse::Invalid,
-            },
+            Ok(handle) => ResourceResponse::Resource(ResourceInfo::Fence {
+                handle: to_safe_descriptor(handle.os_handle),
+            }),
             Err(_) => ResourceResponse::Invalid,
         }
     }
@@ -974,6 +1007,7 @@ impl VirtioGpu {
             resource_create_3d.width,
             resource_create_3d.height,
             0,
+            false,
         );
 
         // Rely on rutabaga to check for duplicate resource ids.
@@ -1090,13 +1124,24 @@ impl VirtioGpu {
             resource_id,
             resource_create_blob,
             rutabaga_iovecs,
-            descriptor.map(|descriptor| RutabagaHandle {
-                os_handle: rutabaga_gfx::HandleType::Descriptor(to_rutabaga_descriptor(descriptor)),
-                handle_type: RUTABAGA_HANDLE_TYPE_MEM_DMABUF,
+            descriptor.map(|descriptor| {
+                RutabagaMesaHandle {
+                    os_handle: to_rutabaga_descriptor(descriptor),
+                    handle_type: RUTABAGA_HANDLE_TYPE_MEM_DMABUF,
+                }
+                .into()
             }),
         )?;
 
-        let resource = VirtioGpuResource::new(resource_id, 0, 0, resource_create_blob.size);
+        let guest_cpu_mappable =
+            (resource_create_blob.blob_flags & VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE) != 0;
+        let resource = VirtioGpuResource::new(
+            resource_id,
+            0,
+            0,
+            resource_create_blob.size,
+            guest_cpu_mappable,
+        );
 
         // Rely on rutabaga to check for duplicate resource ids.
         self.resources.insert(resource_id, resource);
@@ -1117,7 +1162,7 @@ impl VirtioGpu {
         let resource = self
             .resources
             .get_mut(&resource_id)
-            .with_context(|| format!("can't find the resource with id {}", resource_id))
+            .with_context(|| format!("can't find the resource with id {resource_id}"))
             .context(ErrInvalidResourceId)?;
 
         let map_info = self
@@ -1128,9 +1173,12 @@ impl VirtioGpu {
 
         let mut source: Option<VmMemorySource> = None;
         if let Ok(export) = self.rutabaga.export_blob(resource_id) {
+            let export = RutabagaMesaHandle::try_from(export)
+                .context("failed to retrieve the handle info")
+                .context(ErrUnspec)?;
             if let Ok(vulkan_info) = self.rutabaga.vulkan_info(resource_id) {
                 source = Some(VmMemorySource::Vulkan {
-                    descriptor: to_safe_descriptor(export.os_handle.try_as_descriptor()?),
+                    descriptor: to_safe_descriptor(export.os_handle),
                     handle_type: export.handle_type,
                     memory_idx: vulkan_info.memory_idx,
                     device_uuid: vulkan_info.device_id.device_uuid,
@@ -1139,7 +1187,7 @@ impl VirtioGpu {
                 });
             } else if export.handle_type != RUTABAGA_HANDLE_TYPE_MEM_OPAQUE_FD {
                 source = Some(VmMemorySource::Descriptor {
-                    descriptor: to_safe_descriptor(export.os_handle.try_as_descriptor()?),
+                    descriptor: to_safe_descriptor(export.os_handle),
                     offset: 0,
                     size: resource.size,
                 });
@@ -1286,7 +1334,7 @@ impl VirtioGpu {
 
     // Non-public function -- no doc comment needed!
     fn result_from_query(&mut self, resource_id: u32) -> GpuResponse {
-        match self.rutabaga.query(resource_id) {
+        match self.rutabaga.resource3d_info(resource_id) {
             Ok(query) => {
                 let mut plane_info = Vec::with_capacity(4);
                 for plane_index in 0..4 {
@@ -1367,6 +1415,17 @@ impl VirtioGpu {
                 scanout.create_surface(&self.display, None, scanout_rect)?;
             }
         }
+
+        let info = scanout_data.map(|scanout_data| Resource3DInfo {
+            width: scanout_data.width,
+            height: scanout_data.height,
+            drm_fourcc: scanout_data.drm_format,
+            strides: scanout_data.strides,
+            offsets: scanout_data.offsets,
+            modifier: 0,
+        });
+
+        let _ = self.rutabaga.set_scanout(scanout_id, resource_id, info);
 
         resource.scanout_data = scanout_data;
 

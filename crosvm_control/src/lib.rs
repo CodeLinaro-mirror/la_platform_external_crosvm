@@ -31,10 +31,16 @@ use balloon_control::BalloonStats;
 use balloon_control::BalloonWS;
 use balloon_control::WSBucket;
 use base::descriptor::IntoRawDescriptor;
+use base::FromRawDescriptor;
+use base::SafeDescriptor;
 use libc::c_char;
 use libc::c_int;
+use libc::c_void;
 use libc::ssize_t;
 pub use swap::SwapStatus;
+use vm_control::client::do_gpu_display_add;
+use vm_control::client::do_gpu_display_list;
+use vm_control::client::do_gpu_display_remove;
 use vm_control::client::do_modify_battery;
 use vm_control::client::do_net_add;
 use vm_control::client::do_net_remove;
@@ -46,6 +52,9 @@ use vm_control::client::do_usb_list;
 use vm_control::client::handle_request;
 use vm_control::client::handle_request_with_timeout;
 use vm_control::client::vms_request;
+use vm_control::gpu::DisplayMode;
+use vm_control::gpu::DisplayParameters;
+use vm_control::gpu::GpuControlResult;
 use vm_control::BalloonControlCommand;
 use vm_control::BatProperty;
 use vm_control::DiskControlCommand;
@@ -57,6 +66,147 @@ use vm_control::UsbControlResult;
 use vm_control::VmRequest;
 use vm_control::VmResponse;
 use vm_control::USB_CONTROL_MAX_PORTS;
+
+#[repr(C)]
+#[derive(Clone, zerocopy::FromZeros)]
+pub struct CrosvmDisplayEntry {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_rate: u32,
+    pub horizontal_dpi: u32,
+    pub vertical_dpi: u32,
+}
+
+// Must match `VIRTIO_GPU_MAX_SCANOUTS` in `devices/src/virtio/gpu/protocol.rs`
+pub const CROSVM_MAX_DISPLAYS: usize = 16;
+
+/// Simply returns the maximum possible number of GPU displays
+#[no_mangle]
+pub extern "C" fn crosvm_client_max_gpu_displays() -> usize {
+    CROSVM_MAX_DISPLAYS
+}
+
+/// Adds a new display to the crosvm instance whose control socket is listening on `socket_path`.
+///
+/// The function returns true on success or false if an error occurred.
+///
+/// # Safety
+///
+/// Function is unsafe due to raw pointer usage - `socket_path` should be a non-null pointer to a
+/// C string that is valid for reads and not modified for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn crosvm_client_gpu_display_add(
+    socket_path: *const c_char,
+    width: u32,
+    height: u32,
+    refresh_rate: u32,
+    horizontal_dpi: u32,
+    vertical_dpi: u32,
+) -> bool {
+    catch_unwind(|| {
+        let Some(socket_path) = validate_socket_path(socket_path) else {
+            return false;
+        };
+        let mode = DisplayMode::Windowed(width, height);
+        let params = DisplayParameters::new(
+            mode,
+            false, // hidden
+            refresh_rate,
+            horizontal_dpi,
+            vertical_dpi,
+        );
+        let Ok(result) = do_gpu_display_add(socket_path, vec![params]) else {
+            return false;
+        };
+        matches!(result, GpuControlResult::DisplaysUpdated)
+    })
+    .unwrap_or(false)
+}
+
+/// Returns all displays attached to the crosvm instance whose control socket is listening on
+/// `socket_path`.
+///
+/// The function returns the amount of entries written.
+/// # Arguments
+///
+/// * `socket_path` - Path to the crosvm control socket
+/// * `entries` - Pointer to an array of `CrosvmDisplayEntry` where the details about the attached
+///   displays will be written to
+/// * `entries_length` - Amount of entries in the array specified by `entries`
+///
+/// # Safety
+///
+/// Function is unsafe due to raw pointer usage - `socket_path` should be a non-null pointer to a C
+/// string that is valid and for reads and not modified for the duration of the call. `entries`
+/// should be a valid pointer to an array of `CrosvmDisplayEntry` valid for writes that contains at
+/// least `entries_length` elements and is not externally modified for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn crosvm_client_gpu_display_list(
+    socket_path: *const c_char,
+    entries: *mut CrosvmDisplayEntry,
+    entries_length: ssize_t,
+) -> ssize_t {
+    catch_unwind(|| {
+        if entries.is_null() {
+            return -1;
+        }
+        let Some(socket_path) = validate_socket_path(socket_path) else {
+            return -1;
+        };
+        let Ok(GpuControlResult::DisplayList { displays }) = do_gpu_display_list(socket_path)
+        else {
+            return -1;
+        };
+
+        let limit = usize::try_from(entries_length).unwrap_or(0);
+        if limit == 0 {
+            return 0;
+        }
+        let cnt = limit.min(displays.len());
+        // SAFETY: checked that `entries` is not null and `limit` is less than or equal to
+        // `entries_length`.
+        let entries_slice = unsafe { std::slice::from_raw_parts_mut(entries, limit) };
+        for (entry, (id, params)) in entries_slice.iter_mut().zip(displays) {
+            let (width, height) = params.get_window_size();
+            *entry = CrosvmDisplayEntry {
+                id,
+                width,
+                height,
+                refresh_rate: params.refresh_rate,
+                horizontal_dpi: params.horizontal_dpi(),
+                vertical_dpi: params.vertical_dpi(),
+            };
+        }
+        cnt as ssize_t
+    })
+    .unwrap_or(-1)
+}
+
+/// Removes a display from the crosvm instance whose control socket is listening on `socket_path`.
+///
+/// The function returns true on success or false if an error occurred.
+///
+/// # Safety
+///
+/// Function is unsafe due to raw pointer usage - `socket_path` should be a non-null pointer to a
+/// C string that is valid for reads and not modified for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn crosvm_client_gpu_display_remove(
+    socket_path: *const c_char,
+    display_id: u32,
+) -> bool {
+    catch_unwind(|| {
+        let Some(socket_path) = validate_socket_path(socket_path) else {
+            return false;
+        };
+        let Ok(result) = do_gpu_display_remove(socket_path, vec![display_id]) else {
+            return false;
+        };
+        matches!(result, GpuControlResult::DisplaysUpdated)
+    })
+    .unwrap_or(false)
+}
 
 pub const VIRTIO_BALLOON_WS_MAX_NUM_BINS: usize = 16;
 pub const VIRTIO_BALLOON_WS_MAX_NUM_INTERVALS: usize = 15;
@@ -233,7 +383,7 @@ pub unsafe extern "C" fn crosvm_client_balloon_vms_wait_with_timeout(
             if matches!(resp, Ok(VmResponse::Ok)) {
                 return true;
             }
-            println!("adjust failure: {:?}", resp);
+            println!("adjust failure: {resp:?}");
         }
         false
     })
@@ -1331,8 +1481,8 @@ impl TryFrom<&HypervisorKind> for HypervisorFfi {
 pub union HypervisorSpecificVmDescriptorFfi {
     // We use c_int instead of RawFd here because the std::os::fd crate is only available on unix
     // platforms.
-    vm_fd: c_int,
-    _reserved: u64,
+    pub vm_fd: c_int,
+    pub _reserved: u64,
 }
 
 /// A unique identifier of a VM.
@@ -1380,6 +1530,116 @@ pub unsafe extern "C" fn crosvm_get_vm_descriptor(
         } else {
             false
         }
+    })
+    .unwrap_or(false)
+}
+
+/// Platform agnostic wrapper over a file descriptor.
+#[repr(C)]
+pub union FdWrapper {
+    /// File descriptor on linux systems.
+    pub linux_fd: c_int,
+    /// File descriptor on windows systems.
+    pub windows_fd: *mut c_void,
+}
+
+/// Arguments structure for crosvm_add_memory.
+#[repr(C)]
+pub struct AddMemoryArgs {
+    /// File descriptor representing memory (e.g. memfd or dma_buf_fd) shared with the VM.
+    pub fd: FdWrapper,
+    /// Offset.
+    pub offset: u64,
+    /// Start of the memory range in the guest VM that this memory will be mapped to.
+    pub range_start: u64,
+    /// End of the memory range in the guest VM that this memory will be mapped to.
+    pub range_end: u64,
+    /// Whether this memory is cache coherent or not.
+    pub cache_coherent: bool,
+    /// Padding for the future extensions.
+    // TODO(ioffe): is one u64 enough?
+    pub _reserved: u64,
+}
+
+/// Registers memory represented by `memory_args` to the guest VM.
+///
+/// The function returns true on success or false if an error occurred. On success the
+/// `out_region_id` will contain the unique id representing the registered memory in guest.
+///
+/// # Safety
+///
+/// Function is unsafe due to raw pointer usage - `socket_path` should be a non-null pointer to a C
+/// string that is valid for reads and not modified for the duration of the call. `memory_args`
+/// should be a pointer to `AddMemoryArgs` struct valid for read and not modified for the duration
+/// of this call. `out_region_id` should be a pointer to a `u64` valid for writes that is not
+/// externally modified for the duration of this call.
+/// This function takes the ownership of the `memory_args.fd` file descriptor.
+#[no_mangle]
+pub unsafe extern "C" fn crosvm_register_memory(
+    socket_path: *const c_char,
+    memory_args: *const AddMemoryArgs,
+    out_region_id: *mut u64,
+) -> bool {
+    catch_unwind(|| {
+        // SAFETY: `memory_args.fd` is valid during the duration of this function.
+        let fd = unsafe {
+            #[cfg(not(target_os = "windows"))]
+            {
+                SafeDescriptor::from_raw_descriptor((*memory_args).fd.linux_fd)
+            }
+            #[cfg(target_os = "windows")]
+            {
+                SafeDescriptor::from_raw_descriptor((*memory_args).fd.windows_fd)
+            }
+        };
+
+        let Some(socket_path) = validate_socket_path(socket_path) else {
+            return false;
+        };
+
+        if out_region_id.is_null() {
+            return false;
+        }
+
+        let req = VmRequest::RegisterMemory {
+            fd,
+            offset: (*memory_args).offset,
+            range_start: (*memory_args).range_start,
+            range_end: (*memory_args).range_end,
+            cache_coherent: (*memory_args).cache_coherent,
+        };
+        let resp = handle_request(&req, socket_path);
+        if let Ok(VmResponse::RegisterMemory2 { region_id }) = resp {
+            *out_region_id = region_id;
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false)
+}
+
+/// Unregisters memory represented by the `region_id` from the guest IPA space.
+///
+/// The function returns true on success or false if an error occurred.
+///
+/// # Safety
+///
+/// Function is unsafe due to raw pointer usage - `socket_path` should be a non-null pointer to a C
+/// string that is valid for reads and not modified for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn crosvm_unregister_memory(
+    socket_path: *const c_char,
+    region_id: u64,
+) -> bool {
+    catch_unwind(|| {
+        let Some(socket_path) = validate_socket_path(socket_path) else {
+            return false;
+        };
+
+        let req = VmRequest::UnregisterMemory { region_id };
+        let resp = handle_request(&req, socket_path);
+        matches!(resp, Ok(VmResponse::Ok))
     })
     .unwrap_or(false)
 }

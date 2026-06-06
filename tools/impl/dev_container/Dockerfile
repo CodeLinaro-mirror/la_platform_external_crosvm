@@ -16,7 +16,7 @@
 ARG BASE_VERSION
 
 # Build catapult dashboard upload tool in a builder container
-FROM docker.io/golang:bullseye AS gobuilder
+FROM docker.io/golang:latest AS gobuilder
 WORKDIR /root/
 RUN git clone https://fuchsia.googlesource.com/infra/infra
 WORKDIR /root/infra/cmd/catapult
@@ -50,17 +50,17 @@ ENV PATH=/usr/lib/wine:$PATH
 COPY --chmod=555 \
     tools/deps/install-x86_64-other \
     tools/deps/install-aarch64-other \
-    tools/deps/install-armhf-other \
     tools/deps/install-mingw64-other \
     tools/deps/install-riscv64-other \
+    tools/deps/install_rutabaga_gfx_deps \
     rust-toolchain \
     /tools/deps/
 RUN cd /tools/deps \
     && ./install-x86_64-other \
     && ./install-aarch64-other \
-    && ./install-armhf-other \
     && ./install-mingw64-other \
     && ./install-riscv64-other \
+    && ./install_rutabaga_gfx_deps \
     # We only use the nightly toolchain for rustfmt, remove other parts to save space.
     && rustup component remove --toolchain nightly rust-std \
     && rustup component remove --toolchain nightly cargo

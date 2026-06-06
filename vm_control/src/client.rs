@@ -13,15 +13,10 @@ use base::open_file_or_duplicate;
 use remain::sorted;
 use thiserror::Error;
 
-#[cfg(feature = "gpu")]
 pub use crate::gpu::do_gpu_display_add;
-#[cfg(feature = "gpu")]
 pub use crate::gpu::do_gpu_display_list;
-#[cfg(feature = "gpu")]
 pub use crate::gpu::do_gpu_display_remove;
-#[cfg(feature = "gpu")]
 pub use crate::gpu::do_gpu_set_display_mouse_mode;
-#[cfg(feature = "gpu")]
 pub use crate::gpu::ModifyGpuResult;
 pub use crate::sys::handle_request;
 pub use crate::sys::handle_request_with_timeout;
@@ -204,11 +199,11 @@ pub fn do_modify_battery<T: AsRef<Path> + std::fmt::Debug>(
 
     match response {
         Ok(response) => {
-            println!("{}", response);
+            println!("{response}");
             Ok(())
         }
         Err(e) => {
-            println!("error {}", e);
+            println!("error {e}");
             Err(())
         }
     }
@@ -225,7 +220,7 @@ pub fn do_snd_mute_all<T: AsRef<Path> + std::fmt::Debug>(
     match response {
         VmResponse::Ok => Ok(()),
         e => {
-            println!("Unexpected response: {:#}", e);
+            println!("Unexpected response: {e:#}");
             Err(())
         }
     }
@@ -245,7 +240,7 @@ pub fn do_swap_status<T: AsRef<Path> + std::fmt::Debug>(socket_path: T) -> VmsRe
     let response = handle_request(&VmRequest::Swap(SwapCommand::Status), socket_path)?;
     match &response {
         VmResponse::SwapStatus(_) => {
-            println!("{}", response);
+            println!("{response}");
             Ok(())
         }
         r => {
