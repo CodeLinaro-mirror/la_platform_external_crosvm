@@ -54,6 +54,10 @@ rust_library {
     ],
     proc_macros: ["libremain"],
     apex_available: ["com.android.virt"],
+    visibility: [
+        "//external/crosvm:__subpackages__",
+        "//packages/modules/Virtualization/android/virtmgr",
+    ],
 }
 
 rust_library {
