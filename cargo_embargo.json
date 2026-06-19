@@ -243,7 +243,12 @@
       "patch": "patches/Android.bp.patch"
     },
     "crosvm_control": {
-      "patch": "crosvm_control/cargo2android.bp.patch"
+      // The build.rs file compiles the generated C header just as a test, which
+      // tricks cargo_embargo into thinking there is a library dependency that
+      // doesn't actually exist.
+      "dep_blocklist": [
+        "libcrosvm_control_test"
+      ]
     },
     "devices": {
       "no_presubmit": true,

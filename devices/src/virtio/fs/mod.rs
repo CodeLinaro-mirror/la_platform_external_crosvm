@@ -40,6 +40,7 @@ use crate::virtio::Queue;
 use crate::virtio::VirtioDevice;
 use crate::virtio::VirtioPciShmCap;
 
+mod allowlist;
 #[cfg(feature = "arc_quota")]
 mod arc_ioctl;
 mod caps;
@@ -50,6 +51,7 @@ pub mod passthrough;
 mod read_dir;
 mod worker;
 
+pub use allowlist::PathAllowlist;
 pub use config::CachePolicy;
 pub use config::Config;
 use fuse::Server;

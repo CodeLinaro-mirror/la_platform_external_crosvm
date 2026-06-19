@@ -12,6 +12,31 @@ package {
     default_applicable_licenses: ["external_crosvm_license"],
 }
 
+rust_test {
+    name: "crosvm_control_test_src_lib",
+    defaults: ["crosvm_defaults"],
+    host_supported: true,
+    crate_name: "crosvm_control",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/lib.rs",
+    test_suites: ["general-tests"],
+    auto_gen_config: true,
+    test_options: {
+        unit_test: true,
+    },
+    edition: "2021",
+    rustlibs: [
+        "libballoon_control",
+        "libbase_rust",
+        "liblibc",
+        "libswap",
+        "libtempfile",
+        "libvm_control",
+        "libzerocopy",
+    ],
+}
+
 rust_ffi_shared {
     name: "libcrosvm_control_shared",
     defaults: ["crosvm_defaults"],
@@ -29,11 +54,6 @@ rust_ffi_shared {
         "libvm_control",
         "libzerocopy",
     ],
-    // The build.rs file compiles the generated C header just as a test, which
-    // tricks cargo_embargo into thinking there is a library dependency that
-    // doesn't actually exist.
-    //
-    // static_libs: ["libcrosvm_control_test"],
     apex_available: ["com.android.virt"],
 }
 
@@ -54,11 +74,6 @@ rust_ffi_static {
         "libvm_control",
         "libzerocopy",
     ],
-    // The build.rs file compiles the generated C header just as a test, which
-    // tricks cargo_embargo into thinking there is a library dependency that
-    // doesn't actually exist.
-    //
-    // static_libs: ["libcrosvm_control_test"],
     apex_available: ["com.android.virt"],
     visibility: ["//packages/modules/Virtualization/android/virtmgr"],
 }

@@ -12,6 +12,9 @@
 
 pub mod api;
 
+mod any_control_tube;
+pub use any_control_tube::AnyControlTube;
+
 mod device_id;
 pub use device_id::DeviceId;
 pub use device_id::PciId;
@@ -229,6 +232,18 @@ impl Display for DiskControlCommand {
 pub enum DiskControlResult {
     Ok,
     Err(SysError),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum FsAllowlistCommand {
+    AddPaths { paths: Vec<PathBuf> },
+    RemovePaths { paths: Vec<PathBuf> },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum FsAllowlistResponse {
+    Ok,
+    Err(String),
 }
 
 /// Net control commands for adding and removing tap devices.
