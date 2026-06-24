@@ -188,6 +188,10 @@
       "//packages/modules/Virtualization/guest/authfs",
       "//packages/modules/Virtualization/guest/zipfuse",
       "//packages/modules/Virtualization/tests/authfs"
+    ],
+    "libvm_control": [
+      "//external/crosvm:__subpackages__",
+      "//packages/modules/Virtualization/android/virtmgr"
     ]
   },
   "package": {
