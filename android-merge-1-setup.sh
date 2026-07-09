@@ -85,7 +85,7 @@ git commit --amend -a --no-edit
 m crosvm
 
 if [ -n "$bug_number" ] && [ "$bug_number" != "UPDATE BUG NUMBER" ]; then
-  repo upload . $(cat OWNERS.android | grep @google | sed 's/^/--re=/') --cbr
+  repo upload . --re=fmayle@google.com --re=devinmoore@google.com --re=khei@google.com --cbr
 else
   echo "No bug number provided. Skipping upload."
 fi
