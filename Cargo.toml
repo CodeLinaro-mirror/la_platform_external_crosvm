@@ -146,6 +146,7 @@ crosvm_control = { path = "crosvm_control" }
 crypto = { path = "vendor/generic/crypto", package = "crypto_generic" }
 data_model = { path = "common/data_model" }
 devices = { path = "devices" }
+device_virtio_rng = { path = "devices/device_virtio_rng" }
 disk = { path = "disk" }
 e2e_tests = { path = "e2e_tests" }
 ext2 = { path = "ext2" }
@@ -199,7 +200,7 @@ ciborium = "0.2.2"
 enumn = "0.1.0"
 gdbstub = "0.7.0"
 gdbstub_arch = "0.3.0"
-libc = "0.2.153"
+libc = "0.2.188"
 rand = "0.9.2"
 remain = "0.2"
 rutabaga_gfx = "=0.1.80"
@@ -575,6 +576,7 @@ cros_async = { workspace = true }
 cros_tracing = { workspace = true }
 crosvm_cli = { workspace = true }
 devices = { workspace = true }
+device_virtio_rng = { workspace = true }
 disk = { workspace = true }
 document-features = { version = "0.2", optional = true }
 ext2 = { workspace = true }

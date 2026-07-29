@@ -852,6 +852,7 @@ dependencies = [
  "cros_tracing",
  "crosvm_cli",
  "ctrlc",
+ "device_virtio_rng",
  "devices",
  "disk",
  "document-features",
@@ -1010,6 +1011,21 @@ checksum = "576fce04d31d592013a5887ba8d9c3830adff329e5096d7e1eb5e8e61262ca62"
 dependencies = [
  "quote 0.3.15",
  "syn 0.11.11",
+]
+
+[[package]]
+name = "device_virtio_rng"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base",
+ "devices",
+ "jail",
+ "minijail",
+ "rand",
+ "serde",
+ "snapshot",
+ "vm_memory",
 ]
 
 [[package]]
@@ -1765,9 +1781,9 @@ checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
 
 [[package]]
 name = "libc"
-version = "0.2.186"
+version = "0.2.188"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
+checksum = "22053b6a34f84abc97f9129e61334f40174659a1b9bd18c970b83db6a9a6348b"
 
 [[package]]
 name = "libcras"
