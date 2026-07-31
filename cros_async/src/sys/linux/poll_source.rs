@@ -23,6 +23,34 @@ use crate::common_executor::RawExecutor;
 use crate::mem::BackingMemory;
 use crate::AsyncError;
 use crate::AsyncResult;
+
+// ANDROID: In some host environments (e.g. older glibc sysroots such as glibc < 2.26 used in
+// Android host prebuilts), preadv2 and pwritev2 symbols are not exported by libc.so. We invoke
+// the Linux syscalls directly to ensure compatibility across all host and target environments.
+unsafe fn preadv2(
+    fd: libc::c_int,
+    iov: *const libc::iovec,
+    iovcnt: libc::c_int,
+    offset: libc::off_t,
+    flags: libc::c_int,
+) -> libc::ssize_t {
+    let pos_l = offset as libc::c_ulong;
+    let pos_h = 0;
+    libc::syscall(libc::SYS_preadv2, fd, iov, iovcnt, pos_l, pos_h, flags) as libc::ssize_t
+}
+
+unsafe fn pwritev2(
+    fd: libc::c_int,
+    iov: *const libc::iovec,
+    iovcnt: libc::c_int,
+    offset: libc::off_t,
+    flags: libc::c_int,
+) -> libc::ssize_t {
+    let pos_l = offset as libc::c_ulong;
+    let pos_h = 0;
+    libc::syscall(libc::SYS_pwritev2, fd, iov, iovcnt, pos_l, pos_h, flags) as libc::ssize_t
+}
+
 use crate::IoOptions;
 use crate::MemRegion;
 
@@ -123,7 +151,7 @@ impl<F: AsRawDescriptor> PollSource<F> {
                 // Safe because we trust the kernel not to write past the length given and the
                 // pointers/buffers are guaranteed to be valid for the duration of the call.
                 unsafe {
-                    libc::preadv2(
+                    preadv2(
                         self.registered_source.duped_fd.as_raw_fd(),
                         iovecs.as_ptr(),
                         iovecs.len() as i32,
@@ -205,7 +233,7 @@ impl<F: AsRawDescriptor> PollSource<F> {
                 // Safe because we trust the kernel not to write past the length given and the
                 // volatile slices are guaranteed to be valid for the duration of the call.
                 unsafe {
-                    libc::preadv2(
+                    preadv2(
                         self.registered_source.duped_fd.as_raw_fd(),
                         iovecs.as_ptr() as *const libc::iovec,
                         iovecs.len() as libc::c_int,
@@ -296,7 +324,7 @@ impl<F: AsRawDescriptor> PollSource<F> {
                 // Safe because we only read from the passed buffer and the pointers/buffers
                 // are guaranteed to be valid for the duration of the call.
                 unsafe {
-                    libc::pwritev2(
+                    pwritev2(
                         self.registered_source.duped_fd.as_raw_fd(),
                         iovecs.as_ptr(),
                         1,
@@ -379,7 +407,7 @@ impl<F: AsRawDescriptor> PollSource<F> {
                 // Safe because we only read from the passed volatile slices and they are
                 // guaranteed to be valid for the duration of the call.
                 unsafe {
-                    libc::pwritev2(
+                    pwritev2(
                         self.registered_source.duped_fd.as_raw_fd(),
                         iovecs.as_ptr() as *const libc::iovec,
                         iovecs.len() as libc::c_int,
