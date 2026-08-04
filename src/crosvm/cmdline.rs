@@ -21,13 +21,18 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use arch::CpuSet;
-#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+#[cfg(all(
+    any(target_os = "android", target_os = "linux"),
+    target_arch = "aarch64"
+))]
 use arch::DevicePowerManagerConfig;
 use arch::FdtPosition;
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 use arch::FfaConfig;
 #[cfg(target_arch = "x86_64")]
 use arch::MemoryRegionConfig;
+#[cfg(target_arch = "aarch64")]
+use arch::MteConfig;
 use arch::PciConfig;
 use arch::Pstore;
 #[cfg(target_arch = "x86_64")]
@@ -95,6 +100,10 @@ use crate::crosvm::config::HypervisorKind;
 use crate::crosvm::config::InputDeviceOption;
 use crate::crosvm::config::IrqChipKind;
 use crate::crosvm::config::MemOptions;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use crate::crosvm::config::NestedConfig;
+#[cfg(target_arch = "aarch64")]
+use crate::crosvm::config::ToggleMode;
 use crate::crosvm::config::TouchDeviceOption;
 use crate::crosvm::config::VhostUserFrontendOption;
 
@@ -1035,6 +1044,10 @@ pub struct RunCommand {
     ///         Examples:
     ///         sve=[auto=true] - Enables SVE on device if supported. Not enable if unsupported.
     ///         default: auto=true.
+    ///     mte=[auto=bool] - MTE Config. (aarch64 only)
+    ///         Examples:
+    ///         mte=[auto=true] - Enables MTE on device if supported. Not enable if unsupported.
+    ///         default: auto=true.
     pub cpus: Option<CpuOptions>,
 
     #[cfg(all(windows, feature = "crash-report"))]
@@ -1046,8 +1059,11 @@ pub struct RunCommand {
     /// don't set VCPUs real-time until make-rt command is run
     pub delay_rt: Option<bool>,
 
-    // Currently, only pKVM is supported so limit this option to Android kernel.
-    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    // Currently, only pKVM HVC is supported so limit this option to AArch64 Linux.
+    #[cfg(all(
+        any(target_os = "android", target_os = "linux"),
+        target_arch = "aarch64"
+    ))]
     #[argh(option)]
     /// selects the interface for guest-controlled power management of assigned devices.
     pub dev_pm: Option<DevicePowerManagerConfig>,
@@ -1411,6 +1427,7 @@ pub struct RunCommand {
 
     #[cfg(target_arch = "aarch64")]
     #[argh(switch)]
+    /// (DEPRECATED): Use "--cpu mte=[...]".
     /// enable the Memory Tagging Extension in the guest
     pub mte: Option<bool>,
 
@@ -1430,6 +1447,25 @@ pub struct RunCommand {
     /// A name longer than 15 bytes is truncated on Linux-like OSes. This
     /// is no-op on Windows and MacOS at the moment.
     pub name: Option<String>,
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[argh(option, arg_name = "[mode=]off|auto|on")]
+    /// nested virtualization support.
+    ///
+    /// Possible key values:
+    ///     mode=off  - hide it from the guest.
+    ///     mode=auto - expose it if the host supports it.
+    ///     mode=on   - require it; fail to start if the host does
+    ///                 not support it.
+    ///
+    /// Per-architecture support:
+    ///     x86_64  - controls the guest's VMX (Intel) / SVM (AMD)
+    ///         CPUID feature bits (default: auto).
+    ///     aarch64 - boots the guest at virtual EL2 (FEAT_NV2, E2H=1, VHE),
+    ///         so it can run its own guests. Requires a GICv3 irqchip
+    ///         (default: off).
+    ///     riscv64 - not supported.
+    pub nested: Option<NestedConfig>,
 
     #[cfg(all(unix, feature = "net"))]
     #[argh(
@@ -2278,6 +2314,11 @@ impl TryFrom<RunCommand> for super::config::Config {
             cfg.bus_lock_ratelimit = p;
         }
 
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            cfg.nested = cmd.nested.unwrap_or_default();
+        }
+
         cfg.params.extend(cmd.params);
 
         cfg.core_scheduling = cmd.core_scheduling;
@@ -2325,6 +2366,17 @@ impl TryFrom<RunCommand> for super::config::Config {
             }
             #[cfg(target_arch = "aarch64")]
             {
+                if cmd.mte.is_some() {
+                    log::warn!("`--mte` is deprecated; please use `--cpu mte=[...]` instead");
+                }
+                cfg.mte = match (cmd.mte, cpus.mte) {
+                    (Some(true), Some(_)) => {
+                        return Err("cannot specify both --cpu mte=[...] and --mte".to_string());
+                    }
+                    (Some(true), None) => ToggleMode::On,
+                    (_, Some(MteConfig { auto: true })) => ToggleMode::Auto,
+                    _ => ToggleMode::Off,
+                };
                 cfg.sve = cpus.sve;
             }
         }
@@ -2374,17 +2426,16 @@ impl TryFrom<RunCommand> for super::config::Config {
 
         #[cfg(target_arch = "aarch64")]
         {
-            if cmd.mte.unwrap_or_default()
+            if cfg.mte.might_be_enabled()
                 && !(cmd.pmem.is_empty()
                     && cmd.pmem_device.is_empty()
                     && cmd.pstore.is_none()
                     && cmd.rw_pmem_device.is_empty())
             {
                 return Err(
-                    "--mte cannot be specified together with --pstore or pmem flags".to_string(),
+                    "MTE cannot be enabled together with --pstore or pmem flags".to_string()
                 );
             }
-            cfg.mte = cmd.mte.unwrap_or_default();
             cfg.no_pmu = cmd.no_pmu.unwrap_or_default();
             cfg.swiotlb = cmd.swiotlb;
         }
@@ -2392,6 +2443,13 @@ impl TryFrom<RunCommand> for super::config::Config {
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
         {
             cfg.ffa = cmd.ffa;
+        }
+
+        #[cfg(all(
+            any(target_os = "android", target_os = "linux"),
+            target_arch = "aarch64"
+        ))]
+        {
             cfg.dev_pm = cmd.dev_pm;
         }
 
@@ -2804,7 +2862,6 @@ impl TryFrom<RunCommand> for super::config::Config {
         cfg.acpi_tables = cmd.acpi_table;
 
         cfg.usb = !cmd.no_usb.unwrap_or_default();
-        cfg.rng = !cmd.no_rng.unwrap_or_default();
 
         #[cfg(feature = "balloon")]
         {
@@ -3051,8 +3108,6 @@ impl TryFrom<RunCommand> for super::config::Config {
         if !matches!(cfg.protection_type, ProtectionType::Unprotected) {
             // USB devices only work for unprotected VMs.
             cfg.usb = false;
-            // Protected VMs can't trust the RNG device, so don't provide it.
-            cfg.rng = false;
         }
 
         cfg.battery_config = cmd.battery;
@@ -3185,6 +3240,14 @@ impl TryFrom<RunCommand> for super::config::Config {
 
         cfg.name = cmd.name;
 
+        if !cmd.no_rng.unwrap_or_default()
+            // Protected VMs can't trust the RNG device, so don't provide it.
+            && matches!(cfg.protection_type, ProtectionType::Unprotected)
+        {
+            cfg.virtio_device_modules
+                .push(device_virtio_rng::VirtioRngModule.into());
+        }
+
         // Now do validation of constructed config
         super::config::validate_config(&mut cfg)?;
 
@@ -3229,5 +3292,27 @@ mod tests {
         assert_eq!(format_disk_letter("/dev/sd", 701), "/dev/sdzz");
         assert_eq!(format_disk_letter("/dev/sd", 702), "/dev/sdaaa");
         assert_eq!(format_disk_letter("/dev/sd", 703), "/dev/sdaab");
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn parse_cpu_mte_cli() {
+        use argh::FromArgs;
+
+        let cmd = RunCommand::from_args(&[], &["--cpus", "mte=[auto=true]", "/dev/null"]).unwrap();
+        let cfg: crate::crosvm::config::Config = cmd.try_into().unwrap();
+        assert_eq!(cfg.mte, ToggleMode::Auto);
+
+        let cmd = RunCommand::from_args(&[], &["--cpus", "mte=[auto=false]", "/dev/null"]).unwrap();
+        let cfg: crate::crosvm::config::Config = cmd.try_into().unwrap();
+        assert_eq!(cfg.mte, ToggleMode::Off);
+
+        let cmd = RunCommand::from_args(&[], &["--mte", "/dev/null"]).unwrap();
+        let cfg: crate::crosvm::config::Config = cmd.try_into().unwrap();
+        assert_eq!(cfg.mte, ToggleMode::On);
+
+        let cmd = RunCommand::from_args(&[], &["--mte", "--cpus", "mte=[auto=true]", "/dev/null"])
+            .unwrap();
+        assert!(crate::crosvm::config::Config::try_from(cmd).is_err());
     }
 }
