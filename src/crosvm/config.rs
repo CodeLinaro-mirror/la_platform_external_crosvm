@@ -773,6 +773,7 @@ pub struct Config {
     pub sound: Option<PathBuf>,
     pub stub_pci_devices: Vec<StubPciParameters>,
     pub suspended: bool,
+    pub suspended_vcpus: bool,
     #[cfg(target_arch = "aarch64")]
     pub sve: Option<SveConfig>,
     pub swap_dir: Option<PathBuf>,
@@ -821,8 +822,7 @@ pub struct Config {
     #[serde(skip)]
     pub virtio_snds: Vec<SndParameters>,
     pub vsock: Option<VsockConfig>,
-    #[cfg(feature = "vtpm")]
-    pub vtpm_proxy: bool,
+
     pub wayland_socket_paths: BTreeMap<String, PathBuf>,
     #[cfg(all(windows, feature = "gpu"))]
     pub window_procedure_thread_split_config: Option<WindowProcedureThreadSplitConfig>,
@@ -1011,6 +1011,7 @@ impl Default for Config {
             sound: None,
             stub_pci_devices: Vec::new(),
             suspended: false,
+            suspended_vcpus: false,
             #[cfg(target_arch = "aarch64")]
             sve: None,
             swap_dir: None,
@@ -1057,8 +1058,6 @@ impl Default for Config {
             #[cfg(any(target_os = "android", target_os = "linux"))]
             #[cfg(feature = "media")]
             v4l2_proxy: Vec::new(),
-            #[cfg(feature = "vtpm")]
-            vtpm_proxy: false,
             wayland_socket_paths: BTreeMap::new(),
             #[cfg(windows)]
             window_procedure_thread_split_config: None,
