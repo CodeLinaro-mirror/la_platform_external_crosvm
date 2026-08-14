@@ -104,13 +104,7 @@ EOF
 function gen_blueprint_boilerplate() {
 cat <<EOF
 package {
-    // See: http://go/android-license-faq
-    // A large-scale-change added 'default_applicable_licenses' to import
-    // all of the 'license_kinds' from "external_crosvm_license"
-    // to get the below license kinds:
-    //   SPDX-license-identifier-Apache-2.0
-    //   SPDX-license-identifier-BSD
-    default_applicable_licenses: ["external_crosvm_license"],
+    default_applicable_licenses: ["external_rust_crates_crosvm_license"],
 }
 
 python_binary_host {
