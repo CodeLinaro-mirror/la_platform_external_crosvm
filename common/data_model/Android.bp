@@ -10,6 +10,7 @@ license {
     name: "external_rust_crates_data_model_license",
     visibility: [":__subpackages__"],
     license_kinds: ["SPDX-license-identifier-BSD-3-Clause"],
+    license_text: ["LICENSE"],
 }
 
 rust_test {
