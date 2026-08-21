@@ -48,6 +48,7 @@ rust_binary {
         "rutabaga_gfx",
         "usb",
         "vhost",
+        "virtio_wl",
     ],
     rustlibs: [
         "libaarch64_sys_reg",
@@ -277,6 +278,7 @@ rust_test {
         "rutabaga_gfx",
         "usb",
         "vhost",
+        "virtio_wl",
     ],
     rustlibs: [
         "libaarch64_sys_reg",
