@@ -10,6 +10,7 @@ license {
     name: "external_rust_crates_crosvm_license",
     visibility: [":__subpackages__"],
     license_kinds: ["SPDX-license-identifier-BSD-3-Clause"],
+    license_text: ["LICENSE"],
 }
 
 rust_binary {
@@ -47,6 +48,7 @@ rust_binary {
         "rutabaga_gfx",
         "usb",
         "vhost",
+        "virtio_wl",
     ],
     rustlibs: [
         "libaarch64_sys_reg",
@@ -276,6 +278,7 @@ rust_test {
         "rutabaga_gfx",
         "usb",
         "vhost",
+        "virtio_wl",
     ],
     rustlibs: [
         "libaarch64_sys_reg",

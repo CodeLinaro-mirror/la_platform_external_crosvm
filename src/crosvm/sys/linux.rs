@@ -239,6 +239,7 @@ fn create_virtio_devices(
     #[cfg(any(feature = "gpu", feature = "video-decoder", feature = "video-encoder"))]
     let mut resource_bridges = Vec::<Tube>::new();
 
+    #[cfg(feature = "virtio_wl")]
     if !cfg.wayland_socket_paths.is_empty() {
         #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
         let mut wl_resource_bridge = None::<Tube>;
@@ -841,14 +842,6 @@ fn create_virtio_devices(
         }
     }
 
-    if let Some(vsock_config) = &cfg.vsock {
-        devs.push((
-            "vsock",
-            vsock_config
-                .create_virtio_device_and_jail(cfg.protection_type, cfg.jail_config.as_ref())?,
-        ));
-    }
-
     #[cfg(target_arch = "aarch64")]
     {
         if cfg.vhost_scmi {
@@ -964,6 +957,7 @@ fn create_virtio_devices(
         "wayland",
         "multi_touch",
         "window_keyboard",
+        "gpu",
         "console",
         "disk",
         "scsi",

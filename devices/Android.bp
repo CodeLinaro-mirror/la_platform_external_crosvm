@@ -49,6 +49,7 @@ rust_test {
         "rutabaga_gfx",
         "usb",
         "virtio-media",
+        "virtio_wl",
     ],
     cfgs: ["zerocopy_derive_union_into_bytes"],
     rustlibs: [
@@ -162,6 +163,7 @@ rust_test {
         "rutabaga_gfx",
         "usb",
         "virtio-media",
+        "virtio_wl",
     ],
     cfgs: ["zerocopy_derive_union_into_bytes"],
     rustlibs: [
@@ -271,6 +273,7 @@ rust_library {
         "rutabaga_gfx",
         "usb",
         "virtio-media",
+        "virtio_wl",
     ],
     cfgs: ["zerocopy_derive_union_into_bytes"],
     rustlibs: [

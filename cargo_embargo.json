@@ -31,7 +31,9 @@
     "media",
     "net",
     "qcow",
-    "usb"
+    "usb",
+    // Enabled temporarily, until cuttlefish adds support for shifting PCI addresses around.
+    "virtio_wl"
   ],
   "workspace": true,
   "workspace_excludes": [
