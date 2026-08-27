@@ -79,6 +79,12 @@ use base::UnlinkUnixSeqpacketListener;
 use base::*;
 use cros_async::Executor;
 use device_helpers::*;
+#[cfg(feature = "pci-hotplug")]
+use device_virtio_net::NetParameters;
+#[cfg(feature = "pci-hotplug")]
+use device_virtio_net::NetParametersMode;
+#[cfg(feature = "pci-hotplug")]
+use device_virtio_net::NetPciHotplugResourceCarrier;
 use devices::create_devices_worker_thread;
 use devices::serial_device::SerialHardware;
 #[cfg(all(feature = "pvclock", target_arch = "x86_64"))]
@@ -97,10 +103,6 @@ use devices::virtio::vhost_user_backend::VhostUserConnectionTrait;
 use devices::virtio::vhost_user_backend::VhostUserListener;
 #[cfg(feature = "balloon")]
 use devices::virtio::BalloonFeatures;
-#[cfg(feature = "pci-hotplug")]
-use devices::virtio::NetParameters;
-#[cfg(feature = "pci-hotplug")]
-use devices::virtio::NetParametersMode;
 use devices::virtio::VirtioDevice;
 use devices::virtio::VirtioDeviceType;
 use devices::Bus;
@@ -116,8 +118,6 @@ use devices::HotPlugKey;
 use devices::IommuDevType;
 use devices::IrqEventIndex;
 use devices::IrqEventSource;
-#[cfg(feature = "pci-hotplug")]
-use devices::NetResourceCarrier;
 #[cfg(target_arch = "x86_64")]
 use devices::PciAddress;
 #[cfg(target_arch = "x86_64")]
@@ -139,8 +139,6 @@ use devices::PcieRootPort;
 use devices::PcieUpstreamPort;
 use devices::PvPanicCode;
 use devices::PvPanicPciDevice;
-#[cfg(feature = "pci-hotplug")]
-use devices::ResourceCarrier;
 use devices::StubPciDevice;
 use devices::VirtioDeviceArgs;
 use devices::VirtioDeviceModule;
@@ -211,6 +209,8 @@ use crate::crosvm::ratelimit::Ratelimit;
 use crate::crosvm::sys::cmdline::DevicesCommand;
 use crate::crosvm::sys::config::SharedDir;
 use crate::crosvm::sys::config::SharedDirKind;
+#[cfg(feature = "pci-hotplug")]
+use crate::crosvm::sys::linux::pci_hotplug_helpers::PciHotplugResourceCarrier;
 use crate::crosvm::sys::platform::vcpu::VcpuPidTid;
 
 const KVM_PATH: &str = "/dev/kvm";
@@ -406,26 +406,6 @@ fn create_virtio_devices(
         let dev =
             param.create_virtio_device_and_jail(cfg.protection_type, cfg.jail_config.as_ref())?;
         devs.push(("console", dev));
-    }
-
-    for disk in &cfg.disks {
-        let (disk_host_tube, disk_device_tube) = Tube::pair().context("failed to create tube")?;
-        add_control_tube(AnyControlTube::Disk(disk_host_tube));
-        let disk_config = DiskConfig::new(disk, Some(disk_device_tube));
-        devs.push((
-            "disk",
-            disk_config
-                .create_virtio_device_and_jail(cfg.protection_type, cfg.jail_config.as_ref())?,
-        ));
-    }
-
-    if !cfg.scsis.is_empty() {
-        let scsi_config = ScsiConfig(&cfg.scsis);
-        devs.push((
-            "scsi",
-            scsi_config
-                .create_virtio_device_and_jail(cfg.protection_type, cfg.jail_config.as_ref())?,
-        ));
     }
 
     for (index, pmem_disk) in cfg.pmems.iter().enumerate() {
@@ -756,33 +736,6 @@ fn create_virtio_devices(
         ));
     }
 
-    #[cfg(feature = "net")]
-    for opt in &cfg.net {
-        let dev =
-            opt.create_virtio_device_and_jail(cfg.protection_type, cfg.jail_config.as_ref())?;
-        devs.push(("net", dev));
-    }
-
-    #[cfg(feature = "audio")]
-    {
-        for (card_index, virtio_snd) in cfg.virtio_snds.iter().enumerate() {
-            let (snd_host_tube, snd_device_tube) =
-                Tube::pair().context("failed to create tube for snd")?;
-            add_control_tube(AnyControlTube::Snd(snd_host_tube));
-            let mut snd_params = virtio_snd.clone();
-            snd_params.card_index = card_index;
-            devs.push((
-                "snd",
-                create_virtio_snd_device(
-                    cfg.protection_type,
-                    cfg.jail_config.as_ref(),
-                    snd_params,
-                    snd_device_tube,
-                )?,
-            ));
-        }
-    }
-
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[cfg(feature = "media")]
     {
@@ -959,7 +912,7 @@ fn create_virtio_devices(
         "window_keyboard",
         "gpu",
         "console",
-        "disk",
+        "block",
         "scsi",
         "pmem",
         "pmem_ext2",
@@ -2918,14 +2871,14 @@ fn add_hotplug_net(
     });
     let (vm_control_host_tube, vm_control_device_tube) = Tube::pair().context("create tube")?;
     add_control_tube(AnyControlTube::Vm(vm_control_host_tube));
-    let net_carrier_device = NetResourceCarrier::new(
+    let net_carrier_device = NetPciHotplugResourceCarrier::new(
         net_param,
         msi_device_tube,
         ioevent_vm_memory_client,
         vm_control_device_tube,
     );
     hotplug_manager.hotplug_device(
-        vec![ResourceCarrier::VirtioNet(net_carrier_device)],
+        vec![PciHotplugResourceCarrier::VirtioNet(net_carrier_device)],
         linux,
         sys_allocator,
     )
@@ -4279,6 +4232,15 @@ fn run_control(
             &mut suspended_pvclock_state,
             &*linux.vm,
         )?;
+        // Restore pvclock just before starting vCPUs on restore.
+        if post_restore_run_mode == VmRunMode::Running && linux.vm.check_capability(VmCap::PvClock)
+        {
+            if let Some(x) = suspended_pvclock_state.take() {
+                if let Err(e) = linux.vm.set_pvclock(&x) {
+                    error!("failed to restore pvclock on cold restore: {:?}", e);
+                }
+            }
+        }
         // Allow the vCPUs to start for real.
         vcpu::kick_all_vcpus(
             &vcpu_handles,

@@ -852,8 +852,13 @@ dependencies = [
  "cros_tracing",
  "crosvm_cli",
  "ctrlc",
+ "device_virtio_block",
+ "device_virtio_net",
  "device_virtio_rng",
+ "device_virtio_scsi",
+ "device_virtio_snd",
  "device_virtio_tpm",
+ "device_virtio_vsock",
  "devices",
  "disk",
  "document-features",
@@ -911,6 +916,7 @@ version = "0.0.1"
 dependencies = [
  "base",
  "cfg-if",
+ "device_virtio_block",
  "devices",
  "disk",
  "fuse",
@@ -1015,6 +1021,77 @@ dependencies = [
 ]
 
 [[package]]
+name = "device_virtio_block"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argh",
+ "base",
+ "cfg-if",
+ "cros_async",
+ "cros_tracing",
+ "crosvm_cli",
+ "data_model",
+ "devices",
+ "disk",
+ "futures",
+ "hypervisor",
+ "jail",
+ "libc",
+ "minijail",
+ "proc_init",
+ "remain",
+ "serde",
+ "serde_json",
+ "serde_keyvalue",
+ "snapshot",
+ "tempfile",
+ "thiserror 1.0.38",
+ "tube_transporter",
+ "virtio_sys",
+ "vm_control",
+ "vm_memory",
+ "vmm_vhost",
+ "zerocopy 0.8.14",
+]
+
+[[package]]
+name = "device_virtio_net"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argh",
+ "base",
+ "cfg-if",
+ "cros_async",
+ "cros_tracing",
+ "data_model",
+ "devices",
+ "futures",
+ "hypervisor",
+ "jail",
+ "libc",
+ "minijail",
+ "net_sys",
+ "net_util",
+ "proc_init",
+ "remain",
+ "resources",
+ "serde",
+ "serde_keyvalue",
+ "snapshot",
+ "sync",
+ "thiserror 1.0.38",
+ "tube_transporter",
+ "vhost",
+ "virtio_sys",
+ "vm_control",
+ "vm_memory",
+ "vmm_vhost",
+ "zerocopy 0.8.14",
+]
+
+[[package]]
 name = "device_virtio_rng"
 version = "0.1.0"
 dependencies = [
@@ -1027,6 +1104,72 @@ dependencies = [
  "serde",
  "snapshot",
  "vm_memory",
+]
+
+[[package]]
+name = "device_virtio_scsi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base",
+ "cfg-if",
+ "cros_async",
+ "cros_tracing",
+ "data_model",
+ "device_virtio_block",
+ "devices",
+ "disk",
+ "futures",
+ "jail",
+ "minijail",
+ "remain",
+ "serde",
+ "serde_keyvalue",
+ "tempfile",
+ "thiserror 1.0.38",
+ "virtio_sys",
+ "vm_memory",
+ "zerocopy 0.8.14",
+]
+
+[[package]]
+name = "device_virtio_snd"
+version = "0.1.0"
+dependencies = [
+ "android_audio",
+ "anyhow",
+ "argh",
+ "async-trait",
+ "audio_streams",
+ "audio_util",
+ "base",
+ "cfg-if",
+ "cros_async",
+ "cros_tracing",
+ "crosvm_cli",
+ "data_model",
+ "devices",
+ "futures",
+ "hypervisor",
+ "jail",
+ "libc",
+ "libcras",
+ "minijail",
+ "proc_init",
+ "remain",
+ "serde",
+ "serde_bytes",
+ "serde_keyvalue",
+ "snapshot",
+ "sync",
+ "thiserror 1.0.38",
+ "tube_transporter",
+ "virtio_sys",
+ "vm_control",
+ "vm_memory",
+ "vmm_vhost",
+ "win_audio",
+ "zerocopy 0.8.14",
 ]
 
 [[package]]
@@ -1045,6 +1188,31 @@ dependencies = [
  "system_api",
  "thiserror 1.0.38",
  "vm_memory",
+]
+
+[[package]]
+name = "device_virtio_vsock"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base",
+ "cfg-if",
+ "cros_async",
+ "data_model",
+ "devices",
+ "futures",
+ "jail",
+ "libc",
+ "minijail",
+ "remain",
+ "serde",
+ "serde_keyvalue",
+ "snapshot",
+ "thiserror 1.0.38",
+ "vhost",
+ "virtio_sys",
+ "vm_memory",
+ "zerocopy 0.8.14",
 ]
 
 [[package]]

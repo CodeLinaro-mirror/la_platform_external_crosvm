@@ -81,6 +81,12 @@ declare_any_virtio_device_module! {
         Rng(device_virtio_rng::VirtioRngModule),
         #[cfg(feature = "vtpm")]
         Tpm(device_virtio_tpm::VirtioTpmModule),
-        Vsock(devices::virtio::VirtioVsockModule),
+        Vsock(device_virtio_vsock::VirtioVsockModule),
+        #[cfg(feature = "net")]
+        Net(device_virtio_net::NetParameters),
+        Scsi(device_virtio_scsi::VirtioScsiModule),
+        Block(device_virtio_block::DiskOption),
+        #[cfg(feature = "audio")]
+        Snd(device_virtio_snd::VirtioSndModule),
     }
 }

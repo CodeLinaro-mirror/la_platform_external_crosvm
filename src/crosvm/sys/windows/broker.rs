@@ -65,10 +65,18 @@ use crosvm_cli::sys::windows::exit::ExitCode;
 use crosvm_cli::sys::windows::exit::ExitCodeWrapper;
 use crosvm_cli::sys::windows::exit::ExitContext;
 use crosvm_cli::sys::windows::exit::ExitContextAnyhow;
+#[cfg(feature = "net")]
+use device_virtio_net::NetBackendConfig;
+#[cfg(feature = "audio")]
+use device_virtio_snd::parameters::Parameters as SndParameters;
+#[cfg(feature = "audio")]
+use device_virtio_snd::vhost_user::sys::windows::SndBackendConfig;
+#[cfg(feature = "audio")]
+use device_virtio_snd::vhost_user::sys::windows::SndSplitConfig;
+#[cfg(feature = "audio")]
+use device_virtio_snd::vhost_user::sys::windows::SndVmmConfig;
 #[cfg(feature = "audio")]
 use devices::virtio::gpu::AudioDeviceMode;
-#[cfg(feature = "audio")]
-use devices::virtio::snd::parameters::Parameters as SndParameters;
 #[cfg(feature = "gpu")]
 use devices::virtio::vhost_user_backend::gpu::sys::windows::GpuBackendConfig;
 #[cfg(feature = "gpu")]
@@ -83,14 +91,6 @@ use devices::virtio::vhost_user_backend::gpu::sys::windows::InputEventVmmConfig;
 use devices::virtio::vhost_user_backend::gpu::sys::windows::WindowProcedureThreadSplitConfig;
 #[cfg(feature = "gpu")]
 use devices::virtio::vhost_user_backend::gpu::sys::windows::WindowProcedureThreadVmmConfig;
-#[cfg(feature = "audio")]
-use devices::virtio::vhost_user_backend::snd::sys::windows::SndBackendConfig;
-#[cfg(feature = "audio")]
-use devices::virtio::vhost_user_backend::snd::sys::windows::SndSplitConfig;
-#[cfg(feature = "audio")]
-use devices::virtio::vhost_user_backend::snd::sys::windows::SndVmmConfig;
-#[cfg(feature = "net")]
-use devices::virtio::vhost_user_backend::NetBackendConfig;
 use devices::virtio::DeviceType;
 #[cfg(feature = "gpu")]
 use gpu_display::EventDevice;
@@ -1216,7 +1216,7 @@ fn start_up_block_backends(
     #[cfg(feature = "process-invariants")] process_invariants: &EmulatorProcessInvariants,
 ) -> Result<Vec<ChildProcess>> {
     let mut block_children = Vec::new();
-    let disk_options = cfg.disks.clone();
+    let disk_options = cfg.disks_auto_vhost_user.clone();
     for (index, disk_option) in disk_options.iter().enumerate() {
         let block_child = spawn_block_backend(index, main_child, children, wait_ctx, cfg)?;
 

@@ -4,7 +4,7 @@
 
 //! Implements virtio devices, queues, and transport mechanisms.
 
-mod async_utils;
+pub mod async_utils;
 #[cfg(feature = "balloon")]
 mod balloon;
 mod descriptor_chain;
@@ -13,8 +13,6 @@ pub mod device_constants;
 pub mod input;
 mod interrupt;
 mod iommu;
-#[cfg(feature = "net")]
-pub mod net;
 #[cfg(feature = "pvclock")]
 pub mod pvclock;
 mod queue;
@@ -25,20 +23,15 @@ mod virtio_mmio_device;
 mod virtio_pci_common_config;
 mod virtio_pci_device;
 
-pub mod block;
 pub mod console;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(all(unix, feature = "media"))]
 pub mod media;
 pub mod resource_bridge;
-pub mod scsi;
-#[cfg(feature = "audio")]
-pub mod snd;
 pub mod vhost;
 pub mod vhost_user_backend;
 pub mod vhost_user_frontend;
-pub mod vsock;
 
 pub use vmm_vhost::SharedMemoryRegion;
 
@@ -46,7 +39,6 @@ pub use vmm_vhost::SharedMemoryRegion;
 pub use self::balloon::Balloon;
 #[cfg(feature = "balloon")]
 pub use self::balloon::BalloonFeatures;
-pub use self::block::BlockAsync;
 pub use self::console::Console;
 pub use self::descriptor_chain::DescriptorChain;
 pub use self::descriptor_chain::DescriptorChainIter;
@@ -76,21 +68,11 @@ pub use self::iommu::ipc_memory_mapper;
 pub use self::iommu::memory_mapper;
 pub use self::iommu::Iommu;
 pub use self::iommu::IommuError;
-#[cfg(feature = "net")]
-pub use self::net::Net;
-#[cfg(feature = "net")]
-pub use self::net::NetError;
-#[cfg(feature = "net")]
-pub use self::net::NetParameters;
-#[cfg(feature = "net")]
-pub use self::net::NetParametersMode;
 pub use self::queue::split_descriptor_chain::Desc;
 pub use self::queue::split_descriptor_chain::SplitDescriptorChain;
 pub use self::queue::PeekedDescriptorChain;
 pub use self::queue::Queue;
 pub use self::queue::QueueConfig;
-pub use self::scsi::Controller as ScsiController;
-pub use self::scsi::DiskConfig as ScsiDiskConfig;
 pub use self::vhost_user_frontend::VhostUserFrontend;
 #[cfg(any(feature = "video-decoder", feature = "video-encoder"))]
 pub use self::video::VideoDevice;
@@ -102,7 +84,6 @@ pub use self::virtio_pci_device::PciCapabilityType;
 pub use self::virtio_pci_device::VirtioPciCap;
 pub use self::virtio_pci_device::VirtioPciDevice;
 pub use self::virtio_pci_device::VirtioPciShmCap;
-pub use self::vsock::VirtioVsockModule;
 #[cfg(feature = "pvclock")]
 pub use self::DeviceType::Pvclock;
 
@@ -116,20 +97,13 @@ cfg_if::cfg_if! {
         pub mod fs;
 
         pub use self::iommu::sys::linux::vfio_wrapper;
-        #[cfg(feature = "net")]
-        pub use self::net::VhostNetParameters;
-        #[cfg(feature = "net")]
-        pub use self::net::VHOST_NET_DEFAULT_PATH;
         pub use self::p9::P9;
         pub use self::pmem::Pmem;
         pub use self::pmem::PmemConfig;
         pub use self::pmem::MemSlotConfig;
-        #[cfg(feature = "audio")]
-        pub use self::snd::new_sound;
         #[cfg(feature = "virtio_wl")]
         pub use self::wl::Wl;
     } else if #[cfg(windows)] {
-        pub use self::vsock::Vsock;
     } else {
         compile_error!("Unsupported platform");
     }
@@ -151,7 +125,7 @@ use virtio_sys::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 const DEVICE_RESET: u32 = 0x0;
 
 const INTERRUPT_STATUS_USED_RING: u32 = 0x1;
-const INTERRUPT_STATUS_CONFIG_CHANGED: u32 = 0x2;
+pub const INTERRUPT_STATUS_CONFIG_CHANGED: u32 = 0x2;
 
 const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
 
@@ -309,7 +283,7 @@ impl VirtioDeviceType {
 /// Creates a oneshot channel, returning the rx end and adding the tx end to the
 /// provided `Vec`. Useful for creating oneshots that signal a virtqueue future
 /// to stop processing and exit.
-pub(crate) fn create_stop_oneshot(tx_vec: &mut Vec<oneshot::Sender<()>>) -> oneshot::Receiver<()> {
+pub fn create_stop_oneshot(tx_vec: &mut Vec<oneshot::Sender<()>>) -> oneshot::Receiver<()> {
     let (stop_tx, stop_rx) = futures::channel::oneshot::channel();
     tx_vec.push(stop_tx);
     stop_rx
@@ -317,7 +291,7 @@ pub(crate) fn create_stop_oneshot(tx_vec: &mut Vec<oneshot::Sender<()>>) -> ones
 
 /// When we request to stop the worker, this represents the terminal state
 /// for the thread (if it exists).
-pub(crate) enum StoppedWorker<Q> {
+pub enum StoppedWorker<Q> {
     /// Worker stopped successfully & returned its queues.
     WithQueues(Box<Q>),
 

@@ -25,11 +25,18 @@ use arch::VirtioDeviceStub;
 use base::linux::MemfdSeals;
 use base::sys::SharedMemoryLinux;
 use base::*;
+use device_virtio_block::DiskOption;
+#[cfg(feature = "net")]
+use device_virtio_net::create_tap_for_net_device;
+#[cfg(feature = "net")]
+use device_virtio_net::NetBackend;
+#[cfg(feature = "net")]
+use device_virtio_net::NetParameters;
+use device_virtio_vsock::VsockConfig;
 use devices::serial_device::SerialParameters;
 use devices::serial_device::SerialType;
 use devices::vfio::VfioContainerManager;
 use devices::virtio;
-use devices::virtio::block::DiskOption;
 #[cfg(any(feature = "video-decoder", feature = "video-encoder"))]
 use devices::virtio::device_constants::video::VideoBackendType;
 #[cfg(any(feature = "video-decoder", feature = "video-encoder"))]
@@ -40,23 +47,11 @@ use devices::virtio::memory_mapper::BasicMemoryMapper;
 use devices::virtio::memory_mapper::MemoryMapperTrait;
 #[cfg(feature = "pvclock")]
 use devices::virtio::pvclock::PvClock;
-use devices::virtio::scsi::ScsiOption;
-#[cfg(feature = "audio")]
-use devices::virtio::snd::parameters::Parameters as SndParameters;
 use devices::virtio::vfio_wrapper::VfioWrapper;
-#[cfg(feature = "net")]
-use devices::virtio::vhost_user_backend::NetBackend;
 use devices::virtio::vhost_user_backend::VhostUserDeviceBuilder;
 use devices::virtio::vhost_user_backend::VhostUserVsockDevice;
-use devices::virtio::vsock::VsockConfig;
 use devices::virtio::Console;
 use devices::virtio::MemSlotConfig;
-#[cfg(feature = "net")]
-use devices::virtio::NetError;
-#[cfg(feature = "net")]
-use devices::virtio::NetParameters;
-#[cfg(feature = "net")]
-use devices::virtio::NetParametersMode;
 use devices::virtio::PmemConfig;
 use devices::virtio::VhostUserFrontend;
 use devices::virtio::VirtioDevice;
@@ -74,12 +69,6 @@ use hypervisor::ProtectionType;
 use hypervisor::Vm;
 use jail::*;
 use minijail::Minijail;
-#[cfg(feature = "net")]
-use net_util::sys::linux::Tap;
-#[cfg(feature = "net")]
-use net_util::MacAddress;
-#[cfg(feature = "net")]
-use net_util::TapTCommon;
 use resources::Alloc;
 use resources::AllocOptions;
 use resources::SystemAllocator;
@@ -269,7 +258,7 @@ impl VirtioDeviceBuilder for DiskConfig<'_> {
         let disk_image = self.disk.open()?;
         let base_features = virtio::base_features(protection_type);
         Ok(Box::new(
-            virtio::BlockAsync::new(
+            device_virtio_block::BlockAsync::new(
                 base_features,
                 disk_image,
                 self.disk,
@@ -290,7 +279,7 @@ impl VirtioDeviceBuilder for DiskConfig<'_> {
         let base_features = virtio::base_features(ProtectionType::Unprotected);
 
         let block = Box::new(
-            virtio::BlockAsync::new(
+            device_virtio_block::BlockAsync::new(
                 base_features,
                 disk_image,
                 disk,
@@ -303,35 +292,6 @@ impl VirtioDeviceBuilder for DiskConfig<'_> {
         keep_rds.extend(block.keep_rds());
 
         Ok(block)
-    }
-}
-
-pub struct ScsiConfig<'a>(pub &'a [ScsiOption]);
-
-impl<'a> VirtioDeviceBuilder for &'a ScsiConfig<'a> {
-    const NAME: &'static str = "scsi";
-
-    fn create_virtio_device(
-        self,
-        protection_type: ProtectionType,
-    ) -> anyhow::Result<Box<dyn VirtioDevice>> {
-        let base_features = virtio::base_features(protection_type);
-        let disks = self
-            .0
-            .iter()
-            .map(|op| {
-                info!("Trying to attach a scsi device: {}", op.path.display());
-                let file = op.open()?;
-                Ok(virtio::ScsiDiskConfig {
-                    file,
-                    block_size: op.block_size,
-                    read_only: op.read_only,
-                })
-            })
-            .collect::<anyhow::Result<_>>()?;
-        let controller = virtio::ScsiController::new(base_features, disks)
-            .context("failed to create a scsi controller")?;
-        Ok(Box::new(controller))
     }
 }
 
@@ -411,60 +371,6 @@ pub fn create_vhost_user_frontend(
         dev: Box::new(dev),
         // no sandbox here because virtqueue handling is exported to a different process.
         jail: None,
-    })
-}
-
-#[cfg(feature = "audio")]
-pub fn create_virtio_snd_device(
-    protection_type: ProtectionType,
-    jail_config: Option<&JailConfig>,
-    snd_params: SndParameters,
-    snd_device_tube: Tube,
-) -> DeviceResult {
-    let backend = snd_params.backend;
-    let dev = virtio::snd::common_backend::VirtioSnd::new(
-        virtio::base_features(protection_type),
-        snd_params,
-        snd_device_tube,
-    )
-    .context("failed to create cras sound device")?;
-
-    use virtio::snd::parameters::StreamSourceBackend as Backend;
-
-    let policy = match backend {
-        Backend::NULL | Backend::FILE => "snd_null_device",
-        #[cfg(feature = "audio_aaudio")]
-        Backend::Sys(virtio::snd::sys::StreamSourceBackend::AAUDIO) => "snd_aaudio_device",
-        #[cfg(feature = "audio_cras")]
-        Backend::Sys(virtio::snd::sys::StreamSourceBackend::CRAS) => "snd_cras_device",
-        #[cfg(not(any(feature = "audio_cras", feature = "audio_aaudio")))]
-        _ => unreachable!(),
-    };
-
-    let jail = if let Some(jail_config) = jail_config {
-        let mut config = SandboxConfig::new(jail_config, policy);
-        #[cfg(feature = "audio_cras")]
-        if backend == Backend::Sys(virtio::snd::sys::StreamSourceBackend::CRAS) {
-            config.bind_mounts = true;
-        }
-        // TODO(b/267574679): running as current_user may not be required for snd device.
-        config.run_as = RunAsUser::CurrentUser;
-        #[allow(unused_mut)]
-        let mut jail =
-            create_sandbox_minijail(&jail_config.pivot_root, MAX_OPEN_FILES_DEFAULT, &config)?;
-        #[cfg(feature = "audio_cras")]
-        if backend == Backend::Sys(virtio::snd::sys::StreamSourceBackend::CRAS) {
-            let run_cras_path = Path::new("/run/cras");
-            jail.mount_bind(run_cras_path, run_cras_path, true)?;
-        }
-        Some(jail)
-    } else {
-        None
-    };
-
-    Ok(VirtioDeviceStub {
-        dev: Box::new(dev),
-        jail,
     })
 }
 
@@ -762,39 +668,7 @@ impl VirtioDeviceBuilder for &NetParameters {
         self,
         protection_type: ProtectionType,
     ) -> anyhow::Result<Box<dyn VirtioDevice>> {
-        let vq_pairs = self.vq_pairs.unwrap_or(1);
-        let multi_vq = vq_pairs > 1 && self.vhost_net.is_none();
-
-        let features = virtio::base_features(protection_type);
-        let (tap, mac) = create_tap_for_net_device(&self.mode, multi_vq)?;
-
-        Ok(if let Some(vhost_net) = &self.vhost_net {
-            Box::new(
-                virtio::vhost::Net::<_, vhost::Net<_>>::new(
-                    &vhost_net.device,
-                    features,
-                    tap,
-                    mac,
-                    self.packed_queue,
-                    self.pci_address,
-                    self.mrg_rxbuf,
-                )
-                .context("failed to set up virtio-vhost networking")?,
-            ) as Box<dyn VirtioDevice>
-        } else {
-            Box::new(
-                virtio::Net::new(
-                    features,
-                    tap,
-                    vq_pairs,
-                    mac,
-                    self.packed_queue,
-                    self.pci_address,
-                    self.mrg_rxbuf,
-                )
-                .context("failed to set up virtio networking")?,
-            ) as Box<dyn VirtioDevice>
-        })
+        self.create_net_device(protection_type)
     }
 
     fn create_jail(
@@ -807,7 +681,6 @@ impl VirtioDeviceBuilder for &NetParameters {
         } else {
             "net"
         };
-
         simple_jail(jail_config, &virtio_transport.seccomp_policy_file(policy))
     }
 
@@ -824,46 +697,6 @@ impl VirtioDeviceBuilder for &NetParameters {
         keep_rds.extend(backend.as_raw_descriptors());
 
         Ok(Box::new(backend))
-    }
-}
-
-/// Create a new tap interface based on NetParametersMode.
-#[cfg(feature = "net")]
-fn create_tap_for_net_device(
-    mode: &NetParametersMode,
-    multi_vq: bool,
-) -> DeviceResult<(Tap, Option<MacAddress>)> {
-    match mode {
-        NetParametersMode::TapName { tap_name, mac } => {
-            let tap = Tap::new_with_name(tap_name.as_bytes(), true, multi_vq)
-                .map_err(NetError::TapOpen)?;
-            Ok((tap, *mac))
-        }
-        NetParametersMode::TapFd { tap_fd, mac } => {
-            // SAFETY:
-            // Safe because we ensure that we get a unique handle to the fd.
-            let tap = unsafe {
-                Tap::from_raw_descriptor(
-                    validate_raw_descriptor(*tap_fd)
-                        .context("failed to validate tap descriptor")?,
-                )
-                .context("failed to create tap device")?
-            };
-            Ok((tap, *mac))
-        }
-        NetParametersMode::RawConfig {
-            host_ip,
-            netmask,
-            mac,
-        } => {
-            let tap = Tap::new(true, multi_vq).map_err(NetError::TapOpen)?;
-            tap.set_ip_addr(*host_ip).map_err(NetError::TapSetIp)?;
-            tap.set_netmask(*netmask).map_err(NetError::TapSetNetmask)?;
-            tap.set_mac_address(*mac)
-                .map_err(NetError::TapSetMacAddress)?;
-            tap.enable().map_err(NetError::TapEnable)?;
-            Ok((tap, None))
-        }
     }
 }
 
@@ -1067,7 +900,7 @@ impl VirtioDeviceBuilder for &VsockConfig {
     ) -> anyhow::Result<Box<dyn VirtioDevice>> {
         let features = virtio::base_features(protection_type);
 
-        let dev = virtio::vhost::Vsock::new(features, self)
+        let dev = device_virtio_vsock::vhost::Vsock::new(features, self)
             .context("failed to set up virtual socket device")?;
 
         Ok(Box::new(dev))
@@ -1507,7 +1340,7 @@ pub fn create_sound_device(
     protection_type: ProtectionType,
     jail_config: Option<&JailConfig>,
 ) -> DeviceResult {
-    let dev = virtio::new_sound(path, virtio::base_features(protection_type))
+    let dev = device_virtio_snd::new_sound(path, virtio::base_features(protection_type))
         .context("failed to create sound device")?;
 
     Ok(VirtioDeviceStub {
