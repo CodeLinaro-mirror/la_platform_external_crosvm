@@ -11,6 +11,11 @@
     "audio",
     "audio_aaudio",
     "balloon",
+    // Some unit tests depend on `devices` with some test-only APIs enabled.
+    // cargo_embargo can't (yet) automatically generate a variant of libdevices
+    // for the unit tests, so enable it unconditionally for now. As of
+    // 8-27-2026, the extra APIs are just deadcode that will harmless compile out.
+    "devices/test-util",
     "fs_runtime_ugid_map",
     // TODO: The "protos" crate has been modified such that it doesn't work with cargo. If we fix that,
     // we can remove a some patch files and enable "composite-disk" and "registered_events" here.
