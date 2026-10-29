@@ -25,7 +25,15 @@ pub unsafe fn io_uring_setup(num_entries: usize, params: &io_uring_params) -> Re
     Ok(ret as RawFd)
 }
 
-pub unsafe fn io_uring_enter(fd: RawFd, to_submit: u64, to_wait: u64, flags: u32) -> Result<()> {
+// Returns the number of SQEs the kernel actually consumed/submitted this call
+// (per io_uring_enter(2): "the number of I/Os successfully consumed"). This can
+// be LESS than `to_submit` on a normal (non-error, non-EINTR) partial
+// submission -- e.g. the kernel's io_submit_sqes() stops early if it hits a
+// malformed SQE partway through a batch and IORING_SETUP_SUBMIT_ALL was not
+// set. Callers MUST use the returned count (not just treat `Ok` as "all of
+// to_submit went in"), or they risk silently orphaning the unsubmitted tail of
+// the batch -- see URingContext::enter() in uring.rs.
+pub unsafe fn io_uring_enter(fd: RawFd, to_submit: u64, to_wait: u64, flags: u32) -> Result<u32> {
     let ret = syscall(
         SYS_io_uring_enter as c_long,
         fd,
@@ -37,5 +45,5 @@ pub unsafe fn io_uring_enter(fd: RawFd, to_submit: u64, to_wait: u64, flags: u32
     if ret < 0 {
         return Err(Error::last_os_error().raw_os_error().unwrap());
     }
-    Ok(())
+    Ok(ret as u32)
 }

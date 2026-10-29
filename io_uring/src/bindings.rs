@@ -42,6 +42,17 @@ pub const IORING_SETUP_CQSIZE: u32 = 8;
 pub const IORING_SETUP_CLAMP: u32 = 16;
 pub const IORING_SETUP_ATTACH_WQ: u32 = 32;
 pub const IORING_SETUP_R_DISABLED: u32 = 64;
+// When a batch submission hits a bad/invalid SQE partway
+// through, by default the kernel's io_submit_sqes() stops processing the rest
+// of the batch and returns a short count (< to_submit) as a normal, non-error
+// return value from io_uring_enter(2). crosvm's io_uring_enter() FFI wrapper
+// (see syscalls.rs) only distinguishes success (ret >= 0) from failure
+// (ret < 0) and discards the actual count, so enter() in this file always
+// assumes the full `added` count was submitted. Setting this flag makes the
+// kernel keep submitting the rest of the batch (posting an error CQE for the
+// bad SQE) instead of silently orphaning the remaining, already-published
+// SQEs -- see URingContext::new().
+pub const IORING_SETUP_SUBMIT_ALL: u32 = 128;
 pub const IORING_FSYNC_DATASYNC: u32 = 1;
 pub const IORING_TIMEOUT_ABS: u32 = 1;
 pub const IORING_CQE_F_BUFFER: u32 = 1;
