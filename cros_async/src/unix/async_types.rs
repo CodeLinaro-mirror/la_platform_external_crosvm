@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 use crate::{Executor, IoSourceExt};
-use base::{Tube, TubeResult};
+use base::{Tube, TubeError, TubeResult};
 use serde::{de::DeserializeOwned, Serialize};
 use std::io;
 use std::ops::Deref;
@@ -18,7 +18,19 @@ impl AsyncTube {
         });
     }
     pub async fn next<T: DeserializeOwned>(&self) -> TubeResult<T> {
-        self.inner.wait_readable().await.unwrap();
+        // Retry a readiness wait interrupted by a signal; propagate other errors.
+        loop {
+            match self.inner.wait_readable().await {
+                Ok(()) => break,
+                Err(e) => {
+                    let io_err: io::Error = e.into();
+                    if io_err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(TubeError::Recv(io_err));
+                }
+            }
+        }
         self.inner.as_source().recv()
     }
 

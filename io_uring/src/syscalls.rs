@@ -25,7 +25,9 @@ pub unsafe fn io_uring_setup(num_entries: usize, params: &io_uring_params) -> Re
     Ok(ret as RawFd)
 }
 
-pub unsafe fn io_uring_enter(fd: RawFd, to_submit: u64, to_wait: u64, flags: u32) -> Result<()> {
+// Returns the number of SQEs the kernel consumed, which may be less than
+// `to_submit` on a partial submission. See URingContext::enter() in uring.rs.
+pub unsafe fn io_uring_enter(fd: RawFd, to_submit: u64, to_wait: u64, flags: u32) -> Result<u32> {
     let ret = syscall(
         SYS_io_uring_enter as c_long,
         fd,
@@ -37,5 +39,5 @@ pub unsafe fn io_uring_enter(fd: RawFd, to_submit: u64, to_wait: u64, flags: u32
     if ret < 0 {
         return Err(Error::last_os_error().raw_os_error().unwrap());
     }
-    Ok(())
+    Ok(ret as u32)
 }
