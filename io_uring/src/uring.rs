@@ -166,6 +166,23 @@ impl SubmitQueue {
         self.added -= count;
     }
 
+    // Indicates that of the `total` entries we attempted to submit to the kernel in a single
+    // io_uring_enter(2) call, only the first `actual` (0 <= actual <= total) were truly consumed
+    // by the kernel (i.e. io_submit_sqes() returned a short count -- a normal, non-error partial
+    // submission). The `actual` entries are now the kernel's responsibility (safe
+    // to drop from local bookkeeping, same as `complete_submit`); the remaining `total - actual`
+    // entries are still sitting published in the ring but untouched by the kernel, so they must
+    // stay counted in `self.added` so a future `prepare_submit()` call includes them in the next
+    // `to_submit` and re-pokes the kernel to actually process them. Without this, those leftover
+    // SQEs would never be submitted again once the caller stops adding new ops -- see
+    // URingContext::enter().
+    fn complete_partial_submit(&mut self, actual: usize, total: usize) {
+        debug_assert!(actual <= total);
+        debug_assert!(total <= self.submitting);
+        self.complete_submit(actual);
+        self.fail_submit(total - actual);
+    }
+
     unsafe fn add_rw_op(
         &mut self,
         ptr: *const u8,
@@ -229,7 +246,30 @@ impl URingContext {
     /// Creates a `URingContext` where the underlying uring has a space for `num_entries`
     /// simultaneous operations.
     pub fn new(num_entries: usize) -> Result<URingContext> {
-        let ring_params = io_uring_params::default();
+        let mut ring_params = io_uring_params::default();
+        // Without IORING_SETUP_SUBMIT_ALL, a single bad SQE in the
+        // middle of a batch (e.g. a stale/invalid fd) makes the kernel stop
+        // submitting the rest of that batch and return a short count from
+        // io_uring_enter(2). Because `enter()` below (and its FFI wrapper in
+        // syscalls.rs) does not look at that count and unconditionally assumes
+        // the whole batch was submitted, the remaining, already-published SQEs
+        // would be silently orphaned: they stay as Pending entries in `ring.ops`
+        // forever, since the kernel never actually dequeued them and `added`
+        // was wrongly zeroed, so a later idle `wait()` with to_submit == 0 never
+        // re-pokes the kernel to pick them up. Setting this flag tells the
+        // kernel to keep submitting past a bad SQE (posting a normal error CQE
+        // for it instead), which guarantees io_submit_sqes() always returns
+        // exactly `to_submit`, closing this class of silent completion loss.
+        //
+        // IORING_SETUP_SUBMIT_ALL was only added in Linux 5.18. Older kernels
+        // reject ANY unrecognized bit in io_uring_setup(2)'s flags with EINVAL
+        // for the whole call (verified: this is not silently ignored), so this
+        // must be probed rather than assumed -- otherwise crosvm would fail to
+        // create an io_uring context at all on any pre-5.18 kernel. On kernels
+        // that don't support it, enter()'s own partial-submission accounting
+        // (see complete_partial_submit()) remains as the fallback protection
+        // against this bug class.
+        ring_params.flags |= IORING_SETUP_SUBMIT_ALL;
         // The below unsafe block isolates the creation of the URingContext. Each step on it's own
         // is unsafe. Using the uring FD for the mapping and the offsets returned by the kernel for
         // base addresses maintains safety guarantees assuming the kernel API guarantees are
@@ -237,7 +277,17 @@ impl URingContext {
         unsafe {
             // Safe because the kernel is trusted to only modify params and `File` is created with
             // an FD that it takes complete ownership of.
-            let fd = io_uring_setup(num_entries, &ring_params).map_err(Error::Setup)?;
+            let fd = match io_uring_setup(num_entries, &ring_params) {
+                Ok(fd) => fd,
+                Err(libc::EINVAL) => {
+                    // Probe failed: this kernel doesn't understand
+                    // IORING_SETUP_SUBMIT_ALL (pre-5.18). Retry without it so we
+                    // don't regress io_uring availability on older kernels.
+                    ring_params = io_uring_params::default();
+                    io_uring_setup(num_entries, &ring_params).map_err(Error::Setup)?
+                }
+                Err(e) => return Err(Error::Setup(e)),
+            };
             let ring_file = File::from_raw_fd(fd);
 
             // Mmap the submit and completion queues.
@@ -598,14 +648,33 @@ impl URingContext {
         };
 
         match res {
-            Ok(_) => {
-                self.submit_ring.lock().complete_submit(added);
+            Ok(actual_submitted) => {
+                let actual_submitted = actual_submitted as usize;
+                if actual_submitted < added {
+                    // Partial submission: io_submit_sqes() stopped early,
+                    // most commonly because a malformed/invalid SQE partway through the
+                    // batch would have broken the loop pre-IORING_SETUP_SUBMIT_ALL. We
+                    // now set IORING_SETUP_SUBMIT_ALL in URingContext::new() so the
+                    // kernel should always consume the whole batch (posting an error CQE
+                    // for any bad SQE instead of stopping), making this branch
+                    // unreachable in practice. Keep this as defense in depth: correctly
+                    // record only the truly-consumed ops as submitted, and keep the
+                    // untouched remainder counted in `added`/`submitting` so the next
+                    // `prepare_submit()` still reports them and re-pokes the kernel,
+                    // instead of silently orphaning them forever.
+                    self.submit_ring
+                        .lock()
+                        .complete_partial_submit(actual_submitted, added);
+                } else {
+                    self.submit_ring.lock().complete_submit(added);
+                }
                 self.stats
                     .total_ops
-                    .fetch_add(added as u64, Ordering::Relaxed);
+                    .fetch_add(actual_submitted as u64, Ordering::Relaxed);
 
                 // Release store synchronizes with acquire load above.
-                self.in_flight.fetch_add(added, Ordering::Release);
+                self.in_flight
+                    .fetch_add(actual_submitted, Ordering::Release);
             }
             Err(libc::EINTR) => {
                 // io_uring_enter() was interrupted by a signal (e.g. the kernel process
@@ -1605,5 +1674,99 @@ mod tests {
             uring.stats.total_ops.load(Ordering::Relaxed),
             (NUM_SUBMITTERS * ITERATIONS + NUM_COMPLETERS) as u64
         );
+    }
+
+    // With a bad/invalid SQE in the middle of a batch, the kernel's
+    // io_submit_sqes() stops early and io_uring_enter(2) returns a short count as a
+    // normal (non-error) result instead of submitting the whole batch. This test
+    // submits [good_nop, invalid_opcode, good_nop, good_nop] in one batch and
+    // verifies that, with IORING_SETUP_SUBMIT_ALL now set in URingContext::new(),
+    // the kernel keeps going past the bad SQE (posting a normal error CQE for it)
+    // instead of silently dropping the remaining good SQEs on the floor. Before the
+    // fix (IORING_SETUP_SUBMIT_ALL not set, and/or enter() blindly assuming the
+    // whole batch was submitted), the two NOPs after the bad SQE would never get a
+    // CQE and `wait()` below would need to be polled with strictly bounded retries
+    // to avoid hanging this test forever on the very bug under test.
+    #[test]
+    fn submit_all_prevents_orphaned_sqe_after_bad_opcode() {
+        const NUM_ENTRIES: usize = 8;
+        // Comfortably beyond IORING_OP_LAST (34 at the time of writing) on any
+        // kernel this is likely to run on; guaranteed to fail SQE validation.
+        const INVALID_OPCODE: u8 = 0xfe;
+
+        let uring = URingContext::new(NUM_ENTRIES).unwrap();
+
+        uring.add_nop(1).unwrap();
+        // Directly craft a malformed SQE (bad opcode) in the middle of the batch,
+        // bypassing the public add_* helpers (none of which can produce an invalid
+        // opcode on purpose).
+        uring
+            .submit_ring
+            .lock()
+            .prep_next_sqe(|sqe, _iovec| {
+                sqe.opcode = INVALID_OPCODE;
+                sqe.fd = -1;
+                sqe.user_data = 2;
+                sqe.set_addr(0);
+                sqe.len = 0;
+                sqe.set_off(0);
+                sqe.set_buf_index(0);
+                sqe.set_rw_flags(0);
+                sqe.ioprio = 0;
+                sqe.flags = 0;
+            })
+            .unwrap();
+        uring.add_nop(3).unwrap();
+        uring.add_nop(4).unwrap();
+
+        uring.submit().unwrap();
+
+        // Non-blocking-with-bounded-retries collection: this must NEVER degrade into
+        // an unbounded/blocking wait() loop in this particular test, since the
+        // entire point is to verify we are no longer vulnerable to a completion that
+        // never arrives. A bounded poll loop fails the assertions below (rather than
+        // hanging the test runner) if the bug were to be reintroduced.
+        let mut completions: BTreeMap<UserData, io::Result<u32>> = BTreeMap::new();
+        for _ in 0..50 {
+            if uring.complete_ring.num_ready() > 0 {
+                for (user_data, res) in uring.wait().unwrap() {
+                    completions.insert(user_data, res);
+                }
+            }
+            if completions.len() >= 4 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(
+            completions.len(),
+            4,
+            "expected all 4 submitted ops to get a CQE (one of them an error for the \
+             bad opcode), got {} -- a lost completion means IORING_SETUP_SUBMIT_ALL is \
+             not taking effect or the partial-submission accounting regressed: {:?}",
+            completions.len(),
+            completions.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            completions[&1].is_ok(),
+            "nop before the bad SQE should succeed"
+        );
+        assert!(
+            completions[&2].is_err(),
+            "the deliberately-invalid opcode should fail, not succeed or vanish"
+        );
+        assert!(
+            completions[&3].is_ok(),
+            "nop immediately after the bad SQE must not be silently orphaned"
+        );
+        assert!(
+            completions[&4].is_ok(),
+            "nop at the end of the batch must not be silently orphaned"
+        );
+
+        // Local bookkeeping must end up consistent: nothing left dangling in
+        // `added`/`submitting` once every op has a CQE.
+        assert_eq!(uring.submit_ring.lock().added, 0);
     }
 }
