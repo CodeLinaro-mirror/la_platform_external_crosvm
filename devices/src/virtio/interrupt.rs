@@ -89,6 +89,28 @@ impl SignalableInterrupt for Interrupt {
     }
 }
 
+impl SignalableInterrupt for Arc<Interrupt> {
+    fn signal(&self, vector: u16, interrupt_status_mask: u32) {
+        <Interrupt as SignalableInterrupt>::signal(self.as_ref(), vector, interrupt_status_mask);
+    }
+
+    fn signal_used_queue(&self, vector: u16) {
+        <Interrupt as SignalableInterrupt>::signal_used_queue(self.as_ref(), vector);
+    }
+
+    fn signal_config_changed(&self) {
+        <Interrupt as SignalableInterrupt>::signal_config_changed(self.as_ref());
+    }
+
+    fn get_resample_evt(&self) -> Option<&Event> {
+        <Interrupt as SignalableInterrupt>::get_resample_evt(self.as_ref())
+    }
+
+    fn do_interrupt_resample(&self) {
+        <Interrupt as SignalableInterrupt>::do_interrupt_resample(self.as_ref());
+    }
+}
+
 impl<I: SignalableInterrupt> SignalableInterrupt for Arc<Mutex<I>> {
     fn signal(&self, vector: u16, interrupt_status_mask: u32) {
         self.lock().signal(vector, interrupt_status_mask);

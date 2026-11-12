@@ -43,6 +43,9 @@ pub(crate) struct BlockBackend {
     flush_timer: Rc<RefCell<TimerAsync>>,
     flush_timer_armed: Rc<RefCell<bool>>,
     workers: [Option<oneshot::Sender<()>>; Self::MAX_QUEUE_NUM],
+    // This backend has no resize control path, so this is never contended; kept so
+    // flush_disk()/handle_queue() share one signature with `BlockAsync::resize_lock`.
+    resize_lock: Arc<AsyncMutex<()>>,
 }
 
 impl BlockBackend {
@@ -118,8 +121,10 @@ impl BlockBackend {
             .context("Failed to clone flush_timer")
             .and_then(|t| TimerAsync::new(t, ex).context("Failed to create an async timer"))?;
         let flush_timer_armed = Rc::new(RefCell::new(false));
+        let resize_lock = Arc::new(AsyncMutex::new(()));
         ex.spawn_local(flush_disk(
             Rc::clone(&disk_state),
+            Arc::clone(&resize_lock),
             flush_timer_read,
             Rc::clone(&flush_timer_armed),
         ))
@@ -137,6 +142,7 @@ impl BlockBackend {
             flush_timer: flush_timer_write,
             flush_timer_armed,
             workers: Default::default(),
+            resize_lock,
         })
     }
 }
@@ -215,6 +221,7 @@ impl VhostUserBackend for BlockBackend {
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
 
         let disk_state = Rc::clone(&self.disk_state);
+        let resize_lock = Arc::clone(&self.resize_lock);
         let timer = Rc::clone(&self.flush_timer);
         let timer_armed = Rc::clone(&self.flush_timer_armed);
         self.ex
@@ -222,6 +229,7 @@ impl VhostUserBackend for BlockBackend {
                 self.ex.clone(),
                 mem,
                 disk_state,
+                resize_lock,
                 Rc::new(RefCell::new(queue)),
                 kick_evt,
                 doorbell,

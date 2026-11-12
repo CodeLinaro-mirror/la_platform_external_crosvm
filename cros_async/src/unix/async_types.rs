@@ -18,15 +18,19 @@ impl AsyncTube {
         });
     }
     pub async fn next<T: DeserializeOwned>(&self) -> TubeResult<T> {
-        // Propagate wait_readable() failures as a normal TubeResult error instead of
-        // panicking. This can legitimately fail with an error derived from EINTR-style
-        // interruptions of the underlying executor (e.g. io_uring_enter() interrupted by
-        // the kernel process freezer during host-level suspend/resume), which should not
-        // crash the worker thread driving this future.
-        self.inner
-            .wait_readable()
-            .await
-            .map_err(|e| TubeError::Recv(e.into()))?;
+        // Retry a readiness wait interrupted by a signal; propagate other errors.
+        loop {
+            match self.inner.wait_readable().await {
+                Ok(()) => break,
+                Err(e) => {
+                    let io_err: io::Error = e.into();
+                    if io_err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(TubeError::Recv(io_err));
+                }
+            }
+        }
         self.inner.as_source().recv()
     }
 

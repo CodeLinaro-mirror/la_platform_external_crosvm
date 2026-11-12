@@ -18,7 +18,6 @@ use futures::pin_mut;
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures::FutureExt;
 use remain::sorted;
-use sync::Mutex;
 use thiserror::Error as ThisError;
 
 use base::Error as SysError;
@@ -39,8 +38,8 @@ use crate::virtio::{
     Reader, SignalableInterrupt, VirtioDevice, Writer, TYPE_BLOCK,
 };
 
-const QUEUE_SIZE: u16 = 256;
-const NUM_QUEUES: u16 = 1;
+const QUEUE_SIZE: u16 = 1024;
+const NUM_QUEUES: u16 = 16;
 
 #[sorted]
 #[derive(ThisError, Debug)]
@@ -163,10 +162,10 @@ enum WorkerCmd {
     /// Start handling a new virtqueue.
     StartQueue {
         index: usize,
-        queue: Queue,   // raw Queue (Send), wrapped into Rc<RefCell<>> inside worker
-        evt: Event,     // raw Event (Send), converted to EventAsync inside worker
+        queue: Queue, // raw Queue (Send), wrapped into Rc<RefCell<>> inside worker
+        evt: Event,   // raw Event (Send), converted to EventAsync inside worker
         mem: GuestMemory,
-        interrupt: Arc<Mutex<Interrupt>>,  // Arc<Mutex<>> allows Clone + Send
+        interrupt: Arc<Interrupt>,
     },
     /// Stop handling a virtqueue and signal completion.
     StopQueue {
@@ -182,6 +181,7 @@ enum WorkerCmd {
 async fn process_one_request(
     avail_desc: DescriptorChain,
     disk_state: Rc<AsyncMutex<DiskState>>,
+    resize_lock: Arc<AsyncMutex<()>>,
     flush_timer: Rc<RefCell<TimerAsync>>,
     flush_timer_armed: Rc<RefCell<bool>>,
     mem: &GuestMemory,
@@ -203,6 +203,7 @@ async fn process_one_request(
         &mut reader,
         &mut writer,
         disk_state,
+        resize_lock,
         flush_timer,
         flush_timer_armed,
     )
@@ -228,6 +229,7 @@ pub async fn process_one_chain<I: SignalableInterrupt>(
     queue: Rc<RefCell<Queue>>,
     avail_desc: DescriptorChain,
     disk_state: Rc<AsyncMutex<DiskState>>,
+    resize_lock: Arc<AsyncMutex<()>>,
     mem: GuestMemory,
     interrupt: &I,
     flush_timer: Rc<RefCell<TimerAsync>>,
@@ -235,34 +237,33 @@ pub async fn process_one_chain<I: SignalableInterrupt>(
 ) {
     let descriptor_index = avail_desc.index;
     let avail_desc_for_err = avail_desc.clone();
-    let len =
-        match process_one_request(avail_desc, disk_state, flush_timer, flush_timer_armed, &mem)
-            .await
-        {
-            Ok(len) => len,
-            Err(e) => {
-                error!("block: failed to handle request: {}", e);
-                // The virtio spec requires the device to set the
-                // status byte before notifying the driver that the request has
-                // completed.
-                if let Some(status_desc) = avail_desc_for_err
-                    .into_iter()
-                    .writable()
-                    .last()
-                {
-                    if let Err(err) = mem.write_obj_at_addr(
-                        VIRTIO_BLK_S_IOERR,
-                        status_desc.addr,
-                    ) {
-                        error!(
-                            "block: failed to write IOERR status to {}: {}",
-                            status_desc.addr, err
-                        );
-                    }
+    let len = match process_one_request(
+        avail_desc,
+        disk_state,
+        resize_lock,
+        flush_timer,
+        flush_timer_armed,
+        &mem,
+    )
+    .await
+    {
+        Ok(len) => len,
+        Err(e) => {
+            error!("block: failed to handle request: {}", e);
+            // The virtio spec requires the device to set the
+            // status byte before notifying the driver that the request has
+            // completed.
+            if let Some(status_desc) = avail_desc_for_err.into_iter().writable().last() {
+                if let Err(err) = mem.write_obj_at_addr(VIRTIO_BLK_S_IOERR, status_desc.addr) {
+                    error!(
+                        "block: failed to write IOERR status to {}: {}",
+                        status_desc.addr, err
+                    );
                 }
-                0
             }
-        };
+            0
+        }
+    };
 
     let mut queue = queue.borrow_mut();
     queue.add_used(&mem, descriptor_index, len as u32);
@@ -280,6 +281,7 @@ pub async fn handle_queue<I: SignalableInterrupt + Clone + 'static>(
     ex: Executor,
     mem: GuestMemory,
     disk_state: Rc<AsyncMutex<DiskState>>,
+    resize_lock: Arc<AsyncMutex<()>>,
     queue: Rc<RefCell<Queue>>,
     evt: EventAsync,
     interrupt: I,
@@ -302,6 +304,7 @@ pub async fn handle_queue<I: SignalableInterrupt + Clone + 'static>(
                 while let Some(descriptor_chain) = queue.borrow_mut().pop(&mem) {
                     let queue = Rc::clone(&queue);
                     let disk_state = Rc::clone(&disk_state);
+                    let resize_lock = Arc::clone(&resize_lock);
                     let mem = mem.clone();
                     let interrupt = interrupt.clone();
                     let flush_timer = Rc::clone(&flush_timer);
@@ -312,6 +315,7 @@ pub async fn handle_queue<I: SignalableInterrupt + Clone + 'static>(
                             queue,
                             descriptor_chain,
                             disk_state,
+                            resize_lock,
                             mem,
                             &interrupt,
                             flush_timer,
@@ -330,10 +334,11 @@ pub async fn handle_queue<I: SignalableInterrupt + Clone + 'static>(
     }
 }
 
-async fn handle_command_tube(
+async fn handle_command_tube<I: SignalableInterrupt>(
     command_tube: &Option<AsyncTube>,
-    interrupt: Rc<RefCell<Interrupt>>,
+    interrupt: I,
     disk_state: Rc<AsyncMutex<DiskState>>,
+    resize_lock: Arc<AsyncMutex<()>>,
 ) -> Result<(), ExecuteError> {
     let command_tube = match command_tube {
         Some(c) => c,
@@ -347,7 +352,7 @@ async fn handle_command_tube(
             Ok(command) => {
                 let resp = match command {
                     DiskControlCommand::Resize { new_size } => {
-                        resize(Rc::clone(&disk_state), new_size).await
+                        resize(Rc::clone(&disk_state), Arc::clone(&resize_lock), new_size).await
                     }
                 };
 
@@ -357,7 +362,7 @@ async fn handle_command_tube(
                     .await
                     .map_err(ExecuteError::SendingResponse)?;
                 if let DiskControlResult::Ok = resp {
-                    interrupt.borrow().signal_config_changed();
+                    interrupt.signal_config_changed();
                 }
             }
             Err(e) => return Err(ExecuteError::ReceivingCommand(e)),
@@ -365,7 +370,16 @@ async fn handle_command_tube(
     }
 }
 
-async fn resize(disk_state: Rc<AsyncMutex<DiskState>>, new_size: u64) -> DiskControlResult {
+async fn resize(
+    disk_state: Rc<AsyncMutex<DiskState>>,
+    resize_lock: Arc<AsyncMutex<()>>,
+    new_size: u64,
+) -> DiskControlResult {
+    // Take the write lock before the local disk_state lock (same order as
+    // execute_request()/flush_disk()) so this can't race with I/O on another worker's
+    // disk_image clone.
+    let _resize_guard = resize_lock.lock().await;
+
     // Acquire exclusive, mutable access to the state so the virtqueue task won't be able to read
     // the state while resizing.
     let mut disk_state = disk_state.lock().await;
@@ -399,6 +413,7 @@ async fn resize(disk_state: Rc<AsyncMutex<DiskState>>, new_size: u64) -> DiskCon
 /// Periodically flushes the disk when the given timer fires.
 pub async fn flush_disk(
     disk_state: Rc<AsyncMutex<DiskState>>,
+    resize_lock: Arc<AsyncMutex<()>>,
     timer: TimerAsync,
     armed: Rc<RefCell<bool>>,
 ) -> Result<(), ControlError> {
@@ -411,6 +426,9 @@ pub async fn flush_disk(
         // Reset armed before calling fsync to guarantee that IO requests that started after we call
         // fsync will be committed eventually.
         *armed.borrow_mut() = false;
+
+        // See resize_lock's definition: blocks a concurrent resize() on another worker.
+        let _resize_guard = resize_lock.read_lock().await;
 
         disk_state
             .read_lock()
@@ -428,8 +446,32 @@ pub async fn flush_disk(
 async fn run_worker_dynamic(
     ex: &Executor,
     disk_state: &Rc<AsyncMutex<DiskState>>,
+    resize_lock: &Arc<AsyncMutex<()>>,
     mut worker_rx: mpsc::UnboundedReceiver<WorkerCmd>,
     kill_evt: Event,
+    control_tube: Option<AsyncTube>,
+) -> (Result<(), String>, Option<Tube>) {
+    let result = run_worker_dynamic_inner(
+        ex,
+        disk_state,
+        resize_lock,
+        &mut worker_rx,
+        kill_evt,
+        &control_tube,
+    )
+    .await;
+    (result, control_tube.map(Into::into))
+}
+
+// Split out so futures borrowing `control_tube` are dropped before the caller
+// converts it back into a plain `Tube` to return to `BlockAsync`.
+async fn run_worker_dynamic_inner(
+    ex: &Executor,
+    disk_state: &Rc<AsyncMutex<DiskState>>,
+    resize_lock: &Arc<AsyncMutex<()>>,
+    worker_rx: &mut mpsc::UnboundedReceiver<WorkerCmd>,
+    kill_evt: Event,
+    control_tube: &Option<AsyncTube>,
 ) -> Result<(), String> {
     let kill_evt_async = EventAsync::new(kill_evt.0, ex)
         .map_err(|e| format!("failed to create kill EventAsync: {}", e))?;
@@ -448,8 +490,43 @@ async fn run_worker_dynamic(
         .map_err(|e| format!("Failed to create async timer: {}", e))?;
 
     // Spawn the flush_disk task.
-    let disk_flush = flush_disk(disk_state.clone(), flush_timer_read, Rc::clone(&flush_timer_armed)).fuse();
+    let disk_flush = flush_disk(
+        disk_state.clone(),
+        Arc::clone(resize_lock),
+        flush_timer_read,
+        Rc::clone(&flush_timer_armed),
+    )
+    .fuse();
     pin_mut!(disk_flush);
+
+    // `control_tube` is only `Some` for the worker owning the device-level control
+    // channel. Wait for the first StartQueue to hand over the interrupt used to
+    // signal config-change notifications after a resize.
+    let (interrupt_tx, interrupt_rx) = oneshot::channel::<Arc<Interrupt>>();
+    let mut interrupt_tx = Some(interrupt_tx);
+    let control = async {
+        if control_tube.is_none() {
+            // This worker does not own the control channel: nothing to
+            // poll, and no need to wait on the interrupt handle either.
+            futures::future::pending::<()>().await;
+        }
+        let intr = match interrupt_rx.await {
+            Ok(intr) => intr,
+            // The worker was aborted (e.g. via reset()) before any queue —
+            // and thus the device-level interrupt — was ever handed to it.
+            // There is nothing left to signal; exit cleanly.
+            Err(_) => return Ok(()),
+        };
+        handle_command_tube(
+            control_tube,
+            intr,
+            Rc::clone(disk_state),
+            Arc::clone(resize_lock),
+        )
+        .await
+    }
+    .fuse();
+    pin_mut!(control);
 
     // Map from queue index to stop sender.
     let mut queue_stop_txs: BTreeMap<usize, oneshot::Sender<()>> = BTreeMap::new();
@@ -472,20 +549,28 @@ async fn run_worker_dynamic(
                             }
                         };
 
+                        // Hand the device-level interrupt to the (at most
+                        // once) pending control-tube handler; see comment
+                        // above where `control` is built.
+                        if let Some(tx) = interrupt_tx.take() {
+                            let _ = tx.send(Arc::clone(&intr));
+                        }
+
                         // Wrap Queue in Rc<RefCell<>> for async use (safe: single-threaded executor).
                         let queue_rc = Rc::new(RefCell::new(queue));
 
                         let (stop_tx, stop_rx) = oneshot::channel::<()>();
                         queue_stop_txs.insert(index, stop_tx);
 
-                        // Arc<Mutex<Interrupt>> implements SignalableInterrupt, use directly.
+                        // Arc<Interrupt> implements SignalableInterrupt, use directly.
                         ex.spawn_local(handle_queue(
                             ex.clone(),
                             mem,
                             Rc::clone(disk_state),
+                            Arc::clone(resize_lock),
                             queue_rc,
                             evt_async,
-                            intr,  // Arc<Mutex<Interrupt>> implements SignalableInterrupt + Clone
+                            intr,  // Arc<Interrupt> implements SignalableInterrupt + Clone
                             Rc::clone(&flush_timer_write),
                             Rc::clone(&flush_timer_armed),
                             stop_rx,
@@ -515,6 +600,11 @@ async fn run_worker_dynamic(
                     return Err(format!("failed to flush a disk: {}", e));
                 }
             }
+            res = control => {
+                if let Err(e) = res {
+                    return Err(format!("failed to handle a control request: {}", e));
+                }
+            }
         }
     }
 }
@@ -526,6 +616,7 @@ fn run_worker(
     queues: Vec<Queue>,
     mem: GuestMemory,
     disk_state: &Rc<AsyncMutex<DiskState>>,
+    resize_lock: &Arc<AsyncMutex<()>>,
     control_tube: &Option<AsyncTube>,
     queue_evts: Vec<Event>,
     kill_evt: Event,
@@ -544,8 +635,14 @@ fn run_worker(
     let resample = async_utils::handle_irq_resample(&ex, Rc::clone(&interrupt));
     pin_mut!(resample);
 
-    // Handles control requests.
-    let control = handle_command_tube(control_tube, Rc::clone(&interrupt), disk_state.clone());
+    // Handles control requests. resize_lock is threaded through for consistency with
+    // execute_request()/flush_disk(), which are shared with the worker_per_queue path.
+    let control = handle_command_tube(
+        control_tube,
+        Rc::clone(&interrupt),
+        disk_state.clone(),
+        Arc::clone(resize_lock),
+    );
     pin_mut!(control);
 
     // Handle all the queues in one sub-select call.
@@ -576,6 +673,7 @@ fn run_worker(
                     ex.clone(),
                     mem.clone(),
                     Rc::clone(disk_state),
+                    Arc::clone(resize_lock),
                     Rc::clone(&queue),
                     event,
                     Rc::clone(&interrupt),
@@ -589,7 +687,12 @@ fn run_worker(
 
     // Flushes the disk periodically.
     let flush_timer = TimerAsync::new(timer.0, &ex).expect("Failed to create an async timer");
-    let disk_flush = flush_disk(disk_state.clone(), flush_timer, flush_timer_armed);
+    let disk_flush = flush_disk(
+        disk_state.clone(),
+        Arc::clone(resize_lock),
+        flush_timer,
+        flush_timer_armed,
+    );
     pin_mut!(disk_flush);
 
     // Exit if the kill event is triggered.
@@ -634,8 +737,17 @@ pub struct BlockAsync {
     queue_sizes: Vec<u16>,
     worker_per_queue: bool,
     // Map from worker key (queue index if worker_per_queue, else 0) to (thread, sender).
-    worker_threads: BTreeMap<usize, (thread::JoinHandle<()>, mpsc::UnboundedSender<WorkerCmd>)>,
+    worker_threads: BTreeMap<
+        usize,
+        (
+            thread::JoinHandle<Option<Tube>>,
+            mpsc::UnboundedSender<WorkerCmd>,
+        ),
+    >,
     activated_queues: BTreeSet<usize>,
+    // Shared across all workers: resize() takes this exclusively, request/flush I/O takes it
+    // shared, so a resize can't race with in-flight I/O on another worker's disk_image clone.
+    resize_lock: Arc<AsyncMutex<()>>,
 }
 
 impl BlockAsync {
@@ -692,6 +804,7 @@ impl BlockAsync {
             worker_per_queue,
             worker_threads: BTreeMap::new(),
             activated_queues: BTreeSet::new(),
+            resize_lock: Arc::new(AsyncMutex::new(())),
         })
     }
 
@@ -724,9 +837,11 @@ impl BlockAsync {
         let (worker_tx, worker_rx) = mpsc::unbounded::<WorkerCmd>();
         let read_only = self.read_only;
         let sparse = self.sparse;
-        // Only the first worker (key=0) gets the id and control_tube.
-        let id = if key == 0 { self.id.take() } else { self.id.clone() };
+        // Clone (not take) so later workers and post-reset reactivation can still
+        // report the same VIRTIO_BLK_T_GET_ID serial number.
+        let id = self.id.clone();
         let disk_size = self.disk_size.clone();
+        // Only key 0 gets the device's single control channel; reset() hands it back.
         let control_tube = if key == 0 { self.control_tube.take() } else { None };
         let kill_evt = self
             .kill_evt
@@ -734,6 +849,7 @@ impl BlockAsync {
             .ok_or_else(|| "kill_evt is None".to_string())?
             .try_clone()
             .map_err(|e| format!("kill_evt clone failed: {}", e))?;
+        let resize_lock = Arc::clone(&self.resize_lock);
 
         let worker_tx_clone = worker_tx.clone();
         let handle = thread::Builder::new()
@@ -755,14 +871,20 @@ impl BlockAsync {
                     id,
                 }));
 
-                if let Err(e) = ex.run_until(run_worker_dynamic(
-                    &ex,
-                    &disk_state,
-                    worker_rx,
-                    kill_evt,
-                )) {
+                let (result, returned_tube) = ex
+                    .run_until(run_worker_dynamic(
+                        &ex,
+                        &disk_state,
+                        &resize_lock,
+                        worker_rx,
+                        kill_evt,
+                        async_control,
+                    ))
+                    .unwrap_or_else(|e| (Err(format!("executor error: {}", e)), None));
+                if let Err(e) = result {
                     error!("virtio_blk worker {} error: {}", key, e);
                 }
+                returned_tube
             })
             .map_err(|e| format!("Failed to spawn virtio_blk worker {}: {}", key, e))?;
 
@@ -778,9 +900,14 @@ impl BlockAsync {
         reader: &mut Reader,
         writer: &mut Writer,
         disk_state: Rc<AsyncMutex<DiskState>>,
+        resize_lock: Arc<AsyncMutex<()>>,
         flush_timer: Rc<RefCell<TimerAsync>>,
         flush_timer_armed: Rc<RefCell<bool>>,
     ) -> result::Result<(), ExecuteError> {
+        // Taken before the local disk_state lock, same order as resize(). See
+        // resize_lock's definition: blocks a concurrent resize() on another worker.
+        let _resize_guard = resize_lock.read_lock().await;
+
         // Acquire immutable access to disk_state to prevent the disk from being resized.
         let disk_state = disk_state.read_lock().await;
 
@@ -941,8 +1068,6 @@ impl Drop for BlockAsync {
     fn drop(&mut self) {
         if let Some(kill_evt) = self.kill_evt.take() {
             // Ignore the result because there is nothing we can do about it.
-            // Kept as a backstop for single-worker mode / in case a worker
-            // is still waiting on kill_evt instead of a WorkerCmd.
             let _ = kill_evt.write(1);
         }
 
@@ -951,26 +1076,17 @@ impl Drop for BlockAsync {
             let _ = worker_thread.join();
         }
 
-        // Ask each per-queue worker to abort its queues and exit its event
-        // loop, then synchronously wait for its acknowledgment before
-        // joining the thread. A single write(1) to a shared kill_evt can
-        // only wake ONE of the N worker threads polling the same underlying
-        // eventfd (non-EFD_SEMAPHORE semantics), so we signal each worker
-        // individually via its own WorkerCmd channel instead.
+        // A shared kill_evt only wakes one worker, so stop each per-queue worker
+        // individually via its own command channel and wait for it to exit.
         for (_key, (handle, worker_tx)) in std::mem::take(&mut self.worker_threads) {
             let (response_tx, response_rx) = oneshot::channel::<()>();
-            // unbounded_send can fail if the worker already exited (e.g.
-            // due to a disk I/O error) and dropped its receiver. That's
-            // fine: skip waiting on the response and go straight to
-            // join(), which returns immediately for an already-terminated
-            // thread.
+            // If the worker already exited, unbounded_send fails and join() below
+            // returns immediately; if it exits after sending, block_on() resolves
+            // immediately with Err(Canceled) rather than hanging.
             if worker_tx
                 .unbounded_send(WorkerCmd::AbortQueues { response_tx })
                 .is_ok()
             {
-                // If the worker exits/panics before replying, response_tx
-                // is dropped and block_on resolves immediately with
-                // Err(Canceled) rather than hanging.
                 let _ = block_on(response_rx);
             }
             let _ = handle.join();
@@ -1042,8 +1158,8 @@ impl VirtioDevice for BlockAsync {
 
         if self.worker_per_queue {
             // Per-queue worker mode: each queue gets its own worker thread.
-            // Wrap interrupt in Arc<Mutex<>> so it can be cloned across threads.
-            let interrupt_shared = Arc::new(Mutex::new(interrupt));
+            // Share the device-level interrupt across queue workers.
+            let interrupt_shared = Arc::new(interrupt);
             for (idx, (queue, evt)) in queues.into_iter().zip(queue_evts.into_iter()).enumerate() {
                 let worker_tx = match self.start_worker(idx) {
                     Ok(tx) => tx,
@@ -1072,7 +1188,10 @@ impl VirtioDevice for BlockAsync {
             let read_only = self.read_only;
             let sparse = self.sparse;
             let disk_size = self.disk_size.clone();
-            let id = self.id.take();
+            // Clone (not take) so a reset()/reactivation cycle still reports the same
+            // VIRTIO_BLK_T_GET_ID serial number.
+            let id = self.id.clone();
+            let resize_lock = Arc::clone(&self.resize_lock);
             if let Some(disk_image) = self.disk_image.take() {
                 let control_tube = self.control_tube.take();
                 let worker_result = thread::Builder::new()
@@ -1099,6 +1218,7 @@ impl VirtioDevice for BlockAsync {
                             queues,
                             mem,
                             &disk_state,
+                            &resize_lock,
                             &async_control,
                             queue_evts,
                             kill_evt,
@@ -1130,9 +1250,6 @@ impl VirtioDevice for BlockAsync {
     }
 
     fn reset(&mut self) -> bool {
-        // Signal all workers to stop via kill_evt. Kept as a backstop for
-        // single-worker mode / in case a worker is still waiting on
-        // kill_evt instead of a WorkerCmd.
         if let Some(kill_evt) = self.kill_evt.take() {
             if kill_evt.write(1).is_err() {
                 error!("{}: failed to notify the kill event", self.debug_label());
@@ -1140,31 +1257,24 @@ impl VirtioDevice for BlockAsync {
             }
         }
 
-        // Ask each per-queue worker to abort its queues and exit its event
-        // loop, then synchronously wait (reset() is not async) for its
-        // acknowledgment before joining the thread. A single write(1) to a
-        // shared kill_evt can only wake ONE of the N worker threads polling
-        // the same underlying eventfd (non-EFD_SEMAPHORE semantics), so we
-        // signal each worker individually via its own WorkerCmd channel
-        // instead; this avoids reset() hanging in handle.join() when
-        // worker_per_queue is enabled (num_queues > 1).
+        // A shared kill_evt only wakes one worker, so stop each per-queue worker
+        // individually via its own command channel and wait for it to exit.
         for (_key, (handle, worker_tx)) in std::mem::take(&mut self.worker_threads) {
             let (response_tx, response_rx) = oneshot::channel::<()>();
-            // unbounded_send can fail if the worker already exited (e.g.
-            // due to a disk I/O error) and dropped its receiver. That's
-            // fine: skip waiting on the response and go straight to
-            // join(), which returns immediately for an already-terminated
-            // thread.
+            // If the worker already exited, unbounded_send fails and join() below
+            // returns immediately; if it exits after sending, block_on() resolves
+            // immediately with Err(Canceled) rather than hanging.
             if worker_tx
                 .unbounded_send(WorkerCmd::AbortQueues { response_tx })
                 .is_ok()
             {
-                // If the worker exits/panics before replying, response_tx
-                // is dropped and block_on resolves immediately with
-                // Err(Canceled) rather than hanging.
                 let _ = block_on(response_rx);
             }
-            let _ = handle.join();
+            // The worker owning the control tube (key 0) hands it back as its
+            // join() result; restore it so the next activate() can reuse it.
+            if let Ok(Some(tube)) = handle.join() {
+                self.control_tube = Some(tube);
+            }
         }
         self.activated_queues.clear();
 
@@ -1335,7 +1445,14 @@ mod tests {
             id: None,
         }));
 
-        let fut = process_one_request(avail_desc, disk_state, flush_timer, flush_timer_armed, &mem);
+        let fut = process_one_request(
+            avail_desc,
+            disk_state,
+            Arc::new(AsyncMutex::new(())),
+            flush_timer,
+            flush_timer_armed,
+            &mem,
+        );
 
         ex.run_until(fut)
             .expect("running executor failed")
@@ -1404,7 +1521,14 @@ mod tests {
             id: None,
         }));
 
-        let fut = process_one_request(avail_desc, disk_state, flush_timer, flush_timer_armed, &mem);
+        let fut = process_one_request(
+            avail_desc,
+            disk_state,
+            Arc::new(AsyncMutex::new(())),
+            flush_timer,
+            flush_timer_armed,
+            &mem,
+        );
 
         ex.run_until(fut)
             .expect("running executor failed")
@@ -1475,7 +1599,14 @@ mod tests {
             id: Some(*id),
         }));
 
-        let fut = process_one_request(avail_desc, disk_state, flush_timer, flush_timer_armed, &mem);
+        let fut = process_one_request(
+            avail_desc,
+            disk_state,
+            Arc::new(AsyncMutex::new(())),
+            flush_timer,
+            flush_timer_armed,
+            &mem,
+        );
 
         ex.run_until(fut)
             .expect("running executor failed")
